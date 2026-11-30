@@ -47,6 +47,18 @@ public class SpeechTranscriber : IDisposable
         _modelFolder = Path.Combine(assemblyFolder, "models");
         _modelPath = Path.Combine(_modelFolder, "ggml-tiny.bin");
 
+        // Self-heal if a mod manager flattened ggml-tiny.bin into the root plugin folder
+        string flatModelPath = Path.Combine(assemblyFolder, "ggml-tiny.bin");
+        if (!File.Exists(_modelPath) && File.Exists(flatModelPath))
+        {
+            try
+            {
+                Directory.CreateDirectory(_modelFolder);
+                File.Copy(flatModelPath, _modelPath, overwrite: true);
+            }
+            catch { }
+        }
+
         _workerTask = Task.Run(ProcessQueueAsync);
     }
 

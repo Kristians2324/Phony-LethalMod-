@@ -83,6 +83,8 @@ public class PhoneyTestMode : MonoBehaviour
 
     private void Update()
     {
+        if (!PhoneyPlugin.TestModeEnabled.Value) return;
+
         _updateCallCount++;
 
         // Heartbeat every 5 seconds so we know Update() is alive

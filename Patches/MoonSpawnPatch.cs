@@ -12,6 +12,80 @@ public class MoonSpawnPatch
 {
     private static EnemyType? _cachedMaskedEnemyType;
 
+    private sealed class LevelModState
+    {
+        public readonly List<SpawnableEnemyWithRarity> InjectedInside = new();
+        public readonly List<SpawnableEnemyWithRarity> InjectedOutside = new();
+        public readonly List<(SpawnableEnemyWithRarity Entry, int OriginalRarity)> ModifiedRarities = new();
+        public readonly List<SpawnableEnemyWithRarity> StrippedInside = new();
+        public readonly List<SpawnableEnemyWithRarity> StrippedOutside = new();
+        public readonly List<SpawnableEnemyWithRarity> StrippedDaytime = new();
+    }
+
+    private static readonly Dictionary<int, LevelModState> _levelStates = new();
+
+    private static LevelModState GetOrCreateState(SelectableLevel level)
+    {
+        int id = level.GetInstanceID();
+        if (!_levelStates.TryGetValue(id, out var state))
+        {
+            state = new LevelModState();
+            _levelStates[id] = state;
+        }
+        return state;
+    }
+
+    private static void RestorePriorChanges(SelectableLevel level, LevelModState state)
+    {
+        if (state.StrippedInside.Count > 0 && level.Enemies != null)
+        {
+            foreach (var entry in state.StrippedInside)
+            {
+                if (!level.Enemies.Contains(entry)) level.Enemies.Add(entry);
+            }
+            state.StrippedInside.Clear();
+        }
+
+        if (state.StrippedOutside.Count > 0 && level.OutsideEnemies != null)
+        {
+            foreach (var entry in state.StrippedOutside)
+            {
+                if (!level.OutsideEnemies.Contains(entry)) level.OutsideEnemies.Add(entry);
+            }
+            state.StrippedOutside.Clear();
+        }
+
+        if (state.StrippedDaytime.Count > 0 && level.DaytimeEnemies != null)
+        {
+            foreach (var entry in state.StrippedDaytime)
+            {
+                if (!level.DaytimeEnemies.Contains(entry)) level.DaytimeEnemies.Add(entry);
+            }
+            state.StrippedDaytime.Clear();
+        }
+
+        if (state.InjectedInside.Count > 0 && level.Enemies != null)
+        {
+            level.Enemies.RemoveAll(e => state.InjectedInside.Contains(e));
+            state.InjectedInside.Clear();
+        }
+
+        if (state.InjectedOutside.Count > 0 && level.OutsideEnemies != null)
+        {
+            level.OutsideEnemies.RemoveAll(e => state.InjectedOutside.Contains(e));
+            state.InjectedOutside.Clear();
+        }
+
+        if (state.ModifiedRarities.Count > 0)
+        {
+            foreach (var (entry, origRarity) in state.ModifiedRarities)
+            {
+                if (entry != null) entry.rarity = origRarity;
+            }
+            state.ModifiedRarities.Clear();
+        }
+    }
+
     [HarmonyPatch("LoadNewLevel")]
     [HarmonyPrefix]
     private static void LoadNewLevelPrefix(int randomSeed, SelectableLevel newLevel)
@@ -22,6 +96,7 @@ public class MoonSpawnPatch
         PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] MaskedOnlySpawns        = {PhoneyPlugin.MaskedOnlySpawns.Value}");
         PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] MoonSpawnChance         = {PhoneyPlugin.MoonSpawnChance.Value}%");
         PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] MoonSpawnRarity         = {PhoneyPlugin.MoonSpawnRarity.Value}");
+        PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] EnableOutsideSpawning   = {PhoneyPlugin.EnableOutsideSpawning.Value} (Rarity={PhoneyPlugin.OutsideSpawnRarity.Value})");
 
         if (newLevel == null)
         {
@@ -29,22 +104,43 @@ public class MoonSpawnPatch
             return;
         }
 
+        if (!newLevel.spawnEnemiesAndScrap)
+        {
+            PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] '{newLevel.PlanetName}' has spawnEnemiesAndScrap=false (Company/safe moon) — skipping spawn changes.");
+            PhoneyPlugin.Logger.LogInfo("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            return;
+        }
+
+        var state = GetOrCreateState(newLevel);
+        RestorePriorChanges(newLevel, state);
+
         // ── Step 1: Strip non-Masked enemies from ALL spawn pools (inside, outside, daytime) ──
         if (PhoneyPlugin.MaskedOnlySpawns.Value)
         {
             PhoneyPlugin.Logger.LogInfo("[MoonSpawn] MaskedOnlySpawns = true → clearing all non-Masked enemies from inside, outside, and daytime tables...");
-            ClearNonMaskedEnemies(newLevel);
+            ClearNonMaskedEnemies(newLevel, state);
         }
         else
         {
-            PhoneyPlugin.Logger.LogInfo("[MoonSpawn] MaskedOnlySpawns = false → leaving other enemies intact.");
+            PhoneyPlugin.Logger.LogInfo("[MoonSpawn] MaskedOnlySpawns = false → leaving all normal monsters intact.");
         }
 
-        // ── Step 2: Inject/boost Masked into both inside and outside pools ──
+        // ── Step 2: Inject/balance Masked into inside & outside pools based on MoonSpawnChance ──
         if (PhoneyPlugin.EnableCrossMoonSpawning.Value)
         {
-            PhoneyPlugin.Logger.LogInfo("[MoonSpawn] EnableCrossMoonSpawning = true → injecting/boosting Masked into spawn tables...");
-            InjectOrBoostMaskedEnemy(newLevel);
+            float chance = Mathf.Clamp(PhoneyPlugin.MoonSpawnChance.Value, 0f, 100f);
+            bool passesRoll = chance >= 100f
+                || (chance > 0f && (new System.Random(unchecked(randomSeed + 4242)).NextDouble() * 100.0) < chance);
+
+            if (passesRoll)
+            {
+                PhoneyPlugin.Logger.LogInfo("[MoonSpawn] EnableCrossMoonSpawning = true (roll passed) → injecting/balancing Masked in spawn tables...");
+                InjectOrBoostMaskedEnemy(newLevel);
+            }
+            else
+            {
+                PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] EnableCrossMoonSpawning = true (roll skipped at {chance:F0}% chance) → leaving moon Masked spawn vanilla.");
+            }
         }
         else
         {
@@ -112,18 +208,27 @@ public class MoonSpawnPatch
         return true;
     }
 
-    private static void ClearNonMaskedEnemies(SelectableLevel level)
+    private static void ClearNonMaskedEnemies(SelectableLevel level, LevelModState state)
     {
         if (level == null) return;
-        ClearList(level.Enemies, "Inside");
-        ClearList(level.OutsideEnemies, "Outside");
-        ClearList(level.DaytimeEnemies, "Daytime");
+        ClearList(level.Enemies, state.StrippedInside, "Inside");
+        ClearList(level.OutsideEnemies, state.StrippedOutside, "Outside");
+        ClearList(level.DaytimeEnemies, state.StrippedDaytime, "Daytime");
     }
 
-    private static void ClearList(List<SpawnableEnemyWithRarity>? list, string label)
+    private static void ClearList(List<SpawnableEnemyWithRarity>? list, List<SpawnableEnemyWithRarity> strippedStore, string label)
     {
         if (list == null) return;
         int before = list.Count;
+        foreach (var entry in list)
+        {
+            if (entry != null &&
+                (entry.enemyType?.enemyName == null ||
+                 entry.enemyType.enemyName.IndexOf("Masked", StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                strippedStore.Add(entry);
+            }
+        }
         list.RemoveAll(e =>
             e?.enemyType == null ||
             e.enemyType.enemyName == null ||
@@ -147,20 +252,31 @@ public class MoonSpawnPatch
             return;
         }
 
-        int targetRarity = PhoneyPlugin.MoonSpawnRarity.Value;
-        maskedType.MaxCount = PhoneyPlugin.MaxMimicCount.Value;
+        var state = GetOrCreateState(level);
+        int targetInsideRarity = Math.Max(1, PhoneyPlugin.MoonSpawnRarity.Value);
+        maskedType.MaxCount = Math.Max(1, PhoneyPlugin.MaxMimicCount.Value);
 
-        // Guarantee inside Masked spawns
-        InjectIntoList(level.Enemies, maskedType, targetRarity, level.PlanetName, "Inside");
+        // Inside Masked spawn chance
+        InjectIntoList(level.Enemies, maskedType, targetInsideRarity, level.PlanetName, "Inside", state.InjectedInside, state.ModifiedRarities);
 
-        // If Masked-only mode is active, ALSO inject Masked into outside spawns so outdoor exploration has mimics
-        if (PhoneyPlugin.MaskedOnlySpawns.Value)
+        // Outside Masked spawn chance (all spawns across moons, or boosted when MaskedOnlySpawns is true)
+        if (PhoneyPlugin.MaskedOnlySpawns.Value || PhoneyPlugin.EnableOutsideSpawning.Value)
         {
-            InjectIntoList(level.OutsideEnemies, maskedType, targetRarity, level.PlanetName, "Outside");
+            int targetOutsideRarity = PhoneyPlugin.MaskedOnlySpawns.Value
+                ? targetInsideRarity
+                : Math.Max(1, PhoneyPlugin.OutsideSpawnRarity.Value);
+            InjectIntoList(level.OutsideEnemies, maskedType, targetOutsideRarity, level.PlanetName, "Outside", state.InjectedOutside, state.ModifiedRarities);
         }
     }
 
-    private static void InjectIntoList(List<SpawnableEnemyWithRarity>? list, EnemyType maskedType, int targetRarity, string planet, string label)
+    private static void InjectIntoList(
+        List<SpawnableEnemyWithRarity>? list,
+        EnemyType maskedType,
+        int targetRarity,
+        string planet,
+        string label,
+        List<SpawnableEnemyWithRarity> injectedStore,
+        List<(SpawnableEnemyWithRarity Entry, int OriginalRarity)> modifiedStore)
     {
         if (list == null) return;
 
@@ -171,12 +287,15 @@ public class MoonSpawnPatch
 
         if (existing != null)
         {
+            modifiedStore.Add((existing, existing.rarity));
             existing.rarity = targetRarity;
-            PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] '{planet}' {label}: Masked already present — boosted rarity to {targetRarity}.");
+            PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] '{planet}' {label}: Masked already present — set rarity to {targetRarity}.");
         }
         else
         {
-            list.Add(new SpawnableEnemyWithRarity(maskedType, targetRarity));
+            var added = new SpawnableEnemyWithRarity(maskedType, targetRarity);
+            list.Add(added);
+            injectedStore.Add(added);
             PhoneyPlugin.Logger.LogInfo($"[MoonSpawn] '{planet}' {label}: Injected Masked at rarity {targetRarity}.");
         }
     }

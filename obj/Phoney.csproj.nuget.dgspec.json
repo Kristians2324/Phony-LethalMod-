@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj": {}
+    "c:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj": {}
   },
   "projects": {
-    "C:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj": {
-      "version": "1.0.0",
+    "c:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj": {
+      "version": "1.0.2",
       "restore": {
-        "projectUniqueName": "C:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj",
+        "projectUniqueName": "c:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj",
         "projectName": "com.user.phoney",
-        "projectPath": "C:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj",
+        "projectPath": "c:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\Phoney.csproj",
         "packagesPath": "C:\\Users\\USER\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\obj\\",
+        "outputPath": "c:\\Users\\USER\\Documents\\Lethal mods\\Phoney\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\USER\\AppData\\Roaming\\NuGet\\NuGet.Config"
@@ -97,7 +97,7 @@
               "privateAssets": "all"
             }
           },
-          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\8.0.425\\RuntimeIdentifierGraph.json"
+          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\8.0.428\\RuntimeIdentifierGraph.json"
         }
       }
     }

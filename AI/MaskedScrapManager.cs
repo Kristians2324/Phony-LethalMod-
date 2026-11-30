@@ -72,6 +72,20 @@ public class MaskedScrapManager : MonoBehaviour
     {
         get
         {
+            CarriedItems.RemoveAll(it => it == null);
+
+            // Two-handed items can never be pocketed — must always be actively held in hands!
+            if (IsCarryingTwoHanded && !IsHoldingTwoHanded)
+            {
+                var twoHanded = CarriedItems.FirstOrDefault(IsItemTwoHanded);
+                if (twoHanded != null)
+                {
+                    CarriedItems.Remove(twoHanded);
+                    CarriedItems.Insert(0, twoHanded);
+                    AttachPrimaryItem(twoHanded);
+                }
+            }
+
             float total = 1.0f;
             for (int i = 0; i < CarriedItems.Count; i++)
             {
@@ -81,7 +95,18 @@ public class MaskedScrapManager : MonoBehaviour
                     total += Mathf.Max(0f, item.itemProperties.weight - 1.0f);
                 }
             }
-            return total;
+
+            // Also account for visual cosmetic weapon/tool if active and not carrying real scrap
+            if (CarriedItems.Count == 0)
+            {
+                var holder = GetComponent<MaskedHeldItemHolder>();
+                if (holder != null && holder.HeldToolProp != null && holder.HeldToolProp.activeSelf && holder.HeldToolDef != null)
+                {
+                    total += Mathf.Max(0f, holder.HeldToolDef.weight - 1.0f);
+                }
+            }
+
+            return Mathf.Clamp(total, 1.0f, 10.0f);
         }
     }
 
@@ -149,6 +174,72 @@ public class MaskedScrapManager : MonoBehaviour
         }
 
         PhoneyPlugin.Logger.LogInfo($"[ScrapManager] Initialized on '{masked.gameObject.name}'. RightHandBone={_rightHandBone?.name ?? "none"}, BeltBone={_beltBone?.name ?? "none"}, ChestBone={_chestBone?.name ?? "none"}");
+        SuppressMimicThreatScanNodes();
+    }
+
+    private float _nextScanNodeSuppressionTime = 0f;
+
+    private void Update()
+    {
+        if (Time.time >= _nextScanNodeSuppressionTime)
+        {
+            _nextScanNodeSuppressionTime = Time.time + 1.0f;
+            SuppressMimicThreatScanNodes();
+        }
+    }
+
+    /// <summary>
+    /// Suppresses any threat / creature scan nodes (such as MaskFixes' "Body of [Player]" ScanNode on metarig/spine)
+    /// while the mimic is alive. A living disguised crewmate should NEVER display a red threat box or corpse scan node!
+    /// This also prevents the red box from stealing focus over real scrap held or dropped by the mimic.
+    /// </summary>
+    public void SuppressMimicThreatScanNodes()
+    {
+        if (_masked == null || _masked.isEnemyDead) return;
+
+        var scanNodes = _masked.GetComponentsInChildren<ScanNodeProperties>(true);
+        if (scanNodes == null || scanNodes.Length == 0) return;
+
+        for (int i = 0; i < scanNodes.Length; i++)
+        {
+            var sn = scanNodes[i];
+            if (sn == null) continue;
+
+            // Do not touch scan nodes belonging to real held/carried scrap!
+            if (sn.GetComponentInParent<GrabbableObject>() != null) continue;
+
+            // If it's a threat / creature scan node (nodeType == 1) or has "Body of" on the mimic's rig:
+            if (sn.nodeType == 1 || (!string.IsNullOrEmpty(sn.headerText) && sn.headerText.IndexOf("Body of", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                var col = sn.GetComponent<Collider>();
+                if (col != null && col.enabled) col.enabled = false;
+                if (sn.enabled) sn.enabled = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Restores any corpse scan nodes upon actual death so players can scan the dead body if desired.
+    /// </summary>
+    public void RestoreMimicThreatScanNodes()
+    {
+        if (_masked == null) return;
+
+        var scanNodes = _masked.GetComponentsInChildren<ScanNodeProperties>(true);
+        if (scanNodes == null || scanNodes.Length == 0) return;
+
+        for (int i = 0; i < scanNodes.Length; i++)
+        {
+            var sn = scanNodes[i];
+            if (sn == null || sn.GetComponentInParent<GrabbableObject>() != null) continue;
+
+            if (sn.nodeType == 1 || (!string.IsNullOrEmpty(sn.headerText) && sn.headerText.IndexOf("Body of", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                var col = sn.GetComponent<Collider>();
+                if (col != null) col.enabled = true;
+                sn.enabled = true;
+            }
+        }
     }
 
     private static Transform? FindChestBone(Transform root)
@@ -766,6 +857,36 @@ public class MaskedScrapManager : MonoBehaviour
     }
 
     /// <summary>
+    /// Checks if a position is within the Mineshaft elevator car bounds or close to inside point.
+    /// Items inside the elevator car are strictly barred from being re-grabbed by any mimic.
+    /// </summary>
+    public static bool IsInsideMineshaftElevator(Vector3 pos)
+    {
+        try
+        {
+            if (RoundManager.Instance == null || RoundManager.Instance.currentDungeonType != 4)
+                return false;
+
+            var elevator = RoundManager.Instance.currentMineshaftElevator;
+            if (elevator == null)
+            {
+                elevator = UnityEngine.Object.FindObjectOfType<MineshaftElevatorController>();
+            }
+
+            if (elevator != null)
+            {
+                if (elevator.elevatorBounds != null && elevator.elevatorBounds.bounds.Contains(pos))
+                    return true;
+
+                if (elevator.elevatorInsidePoint != null && Vector3.Distance(pos, elevator.elevatorInsidePoint.position) <= 2.8f)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
     /// Scans the map for unheld, reachable scrap items within maxDistance of the mimic.
     /// Respects interior vs. exterior environment boundaries.
     /// Outside mimics can collect scrap sitting near the outside entrance door to haul it to the Ship!
@@ -796,6 +917,9 @@ public class MaskedScrapManager : MonoBehaviour
             if (IsKeyItem(item)) continue;
             if (IsPlayerBodyOrRagdoll(item)) continue;
 
+            // Hive-mind scrap de-confliction: don't target the exact same scrap piece another mimic is already approaching!
+            if (MimicHiveMind.Instance.IsScrapTargetedByOther(_masked, item)) continue;
+
             // Two-handed inventory rules (matching real player behavior):
             // - If already carrying ANY item, skip two-handed items (can't carry both)
             // - If holding a two-handed item, skip everything (hands are full)
@@ -821,6 +945,9 @@ public class MaskedScrapManager : MonoBehaviour
             // Inside mimics do not re-grab scrap already dropped at the interior door.
             // But outside mimics CAN grab scrap left outside near the door to haul it back to the ship!
             if (!_masked.isOutside && IsNearEntranceDoor(item.transform.position)) continue;
+
+            // Items delivered into the Mineshaft elevator are strictly untouchable!
+            if (IsInsideMineshaftElevator(item.transform.position)) continue;
 
             float d = Vector3.Distance(myPos, item.transform.position);
             if (d > bestDist) continue;
@@ -934,6 +1061,15 @@ public class MaskedScrapManager : MonoBehaviour
 
         ExecuteGrabLocally(scrap);
 
+        if (scrap.NetworkObject != null)
+        {
+            GloballyProcessedScrapIds.Add(scrap.NetworkObject.NetworkObjectId);
+        }
+        if (!_ignoredItems.Contains(scrap))
+        {
+            _ignoredItems.Add(scrap);
+        }
+
         // Apply randomized small-to-medium negative value reduction when touched by a mimic
         if (PhoneyPlugin.EnableMimicTouchReduction.Value && scrap.NetworkObject != null)
         {
@@ -999,6 +1135,7 @@ public class MaskedScrapManager : MonoBehaviour
 
     /// <summary>
     /// Drops all carried scrap items in a neat grouping at the target floor position and syncs to all clients.
+    /// Items are spaced out laterally so their colliders and scan nodes never collide or overlap.
     /// </summary>
     public void DropRealScrap(Vector3 targetFloorPos, bool isElevatorStaged = false, bool isLadderStaged = false)
     {
@@ -1012,18 +1149,23 @@ public class MaskedScrapManager : MonoBehaviour
         PhoneyPlugin.Logger.LogInfo(
             $"[ScrapManager] '{_masked.gameObject.name}' dropping {itemsToDrop.Count} carried item(s) at {targetFloorPos} (isElevatorStaged={isElevatorStaged}, isLadderStaged={isLadderStaged}, inShip={inShip}).");
 
+        Vector3 forward = transform.forward;
+        forward.y = 0;
+        if (forward == Vector3.zero) forward = Vector3.forward;
+        forward.Normalize();
+        Vector3 right = Vector3.Cross(Vector3.up, forward).normalized;
+
         for (int i = 0; i < itemsToDrop.Count; i++)
         {
             var scrap = itemsToDrop[i];
             if (scrap == null) continue;
 
-            // Slightly stagger drop position so multiple items don't overlap into each other
+            // Space multiple items laterally with 0.45m clearance so colliders and scan nodes never overlap
             Vector3 itemFloorPos = targetFloorPos;
-            if (i > 0)
+            if (itemsToDrop.Count > 1)
             {
-                Vector3 spread = UnityEngine.Random.insideUnitSphere * 0.45f;
-                spread.y = 0;
-                itemFloorPos += spread;
+                float lateralOffset = (i - (itemsToDrop.Count - 1) * 0.5f) * 0.45f;
+                itemFloorPos = targetFloorPos + right * lateralOffset;
             }
 
             ExecuteDropLocally(scrap, itemFloorPos, isElevatorStaged, isLadderStaged);
@@ -1046,13 +1188,99 @@ public class MaskedScrapManager : MonoBehaviour
     }
 
     /// <summary>
-    /// Immediately drops all held and carried scrap at current feet position (e.g. on ambush charge or death).
+    /// Drops carried scrap inside the Mineshaft elevator car, parenting it to the moving elevator platform.
+    /// Marks the scrap as permanently processed and ignored so mimics never loop on it.
+    /// </summary>
+    public void DropRealScrapInMineshaftElevator(Vector3 targetFloorPos, MineshaftElevatorController? elevator)
+    {
+        if (CarriedItems.Count == 0 || _masked == null) return;
+
+        var itemsToDrop = CarriedItems.ToList();
+        PhoneyPlugin.Logger.LogInfo(
+            $"[ScrapManager] '{_masked.gameObject.name}' dropping {itemsToDrop.Count} carried item(s) INSIDE Mineshaft elevator at {targetFloorPos}.");
+
+        Vector3 forward = transform.forward;
+        forward.y = 0;
+        if (forward == Vector3.zero) forward = Vector3.forward;
+        forward.Normalize();
+        Vector3 right = Vector3.Cross(Vector3.up, forward).normalized;
+
+        for (int i = 0; i < itemsToDrop.Count; i++)
+        {
+            var scrap = itemsToDrop[i];
+            if (scrap == null) continue;
+
+            Vector3 itemFloorPos = targetFloorPos;
+            if (itemsToDrop.Count > 1)
+            {
+                float lateralOffset = (i - (itemsToDrop.Count - 1) * 0.5f) * 0.35f;
+                itemFloorPos = targetFloorPos + right * lateralOffset;
+            }
+
+            ExecuteDropLocally(scrap, itemFloorPos, isElevatorStaged: false, isLadderStaged: false);
+
+            if (_masked.NetworkObject != null && scrap.NetworkObject != null)
+            {
+                PhoneyNetworkManager.Instance.BroadcastItemDrop(
+                    _masked.NetworkObject.NetworkObjectId,
+                    scrap.NetworkObject.NetworkObjectId,
+                    itemFloorPos,
+                    isElevatorStaged: false);
+            }
+
+            PhoneyPlugin.Logger.LogInfo(
+                $"[ScrapManager] '{_masked.gameObject.name}' dropped scrap '{scrap.itemProperties?.itemName ?? "Item"}' ({i + 1}/{itemsToDrop.Count}) inside Mineshaft elevator.");
+        }
+
+        CarriedItems.Clear();
+    }
+
+    /// <summary>
+    /// Calculates a floor drop position safely spaced away from the mimic's body collider and corpse.
+    /// Performs raycasts to verify clear clearance from walls and finds exact floor landing.
+    /// </summary>
+    public static Vector3 GetSafeDropPosition(Vector3 originPos, Vector3 forwardDir, float desiredDistance = 1.35f)
+    {
+        forwardDir.y = 0;
+        if (forwardDir == Vector3.zero) forwardDir = Vector3.forward;
+        forwardDir.Normalize();
+
+        Vector3 candidate = originPos + forwardDir * desiredDistance;
+        int layerMask = StartOfRound.Instance != null 
+            ? StartOfRound.Instance.collidersAndRoomMaskAndDefault 
+            : ~0;
+
+        // Wall obstacle check
+        Ray wallRay = new Ray(originPos + Vector3.up * 0.5f, forwardDir);
+        if (Physics.Raycast(wallRay, out RaycastHit wallHit, desiredDistance + 0.3f, layerMask, QueryTriggerInteraction.Ignore))
+        {
+            float safeDist = Mathf.Max(0.6f, wallHit.distance - 0.45f);
+            candidate = originPos + forwardDir * safeDist;
+        }
+
+        // Exact floor landing
+        Ray floorRay = new Ray(candidate + Vector3.up * 0.8f, Vector3.down);
+        if (Physics.Raycast(floorRay, out RaycastHit floorHit, 4.0f, layerMask, QueryTriggerInteraction.Ignore))
+        {
+            candidate = floorHit.point;
+        }
+        else if (UnityEngine.AI.NavMesh.SamplePosition(candidate, out UnityEngine.AI.NavMeshHit navHit, 3.0f, UnityEngine.AI.NavMesh.AllAreas))
+        {
+            candidate = navHit.position;
+        }
+
+        return candidate;
+    }
+
+    /// <summary>
+    /// Immediately drops all held and carried scrap safely spaced away from feet/corpse (e.g. on ambush charge or death).
     /// </summary>
     public void DropHeldScrapImmediately()
     {
         if (CarriedItems.Count > 0)
         {
-            DropRealScrap(transform.position + transform.forward * 0.4f);
+            Vector3 dropPos = GetSafeDropPosition(transform.position, transform.forward, 1.35f);
+            DropRealScrap(dropPos);
         }
     }
 
@@ -1150,6 +1378,11 @@ public class MaskedScrapManager : MonoBehaviour
                 {
                     prev.isPocketed = true;
                     prev.EnableItemMeshes(false);
+                    var prevScanNodes = prev.GetComponentsInChildren<ScanNodeProperties>(true);
+                    if (prevScanNodes != null)
+                    {
+                        foreach (var sn in prevScanNodes) if (sn != null) sn.enabled = false;
+                    }
                     Transform beltBone = _beltBone ?? transform;
                     prev.parentObject = beltBone;
                     prev.transform.SetParent(beltBone, false);
@@ -1158,6 +1391,15 @@ public class MaskedScrapManager : MonoBehaviour
             CarriedItems.Remove(scrap);
             CarriedItems.Insert(0, scrap);
             AttachPrimaryItem(scrap);
+
+            if (scrap.NetworkObject != null)
+            {
+                GloballyProcessedScrapIds.Add(scrap.NetworkObject.NetworkObjectId);
+            }
+            if (!_ignoredItems.Contains(scrap))
+            {
+                _ignoredItems.Add(scrap);
+            }
             return;
         }
 
@@ -1186,6 +1428,22 @@ public class MaskedScrapManager : MonoBehaviour
             scrap.transform.SetParent(beltBone, false);
             scrap.transform.localPosition = Vector3.zero;
             scrap.EnableItemMeshes(false); // CRITICAL: POCKETED ITEMS ARE INVISIBLE!
+
+            // Disable scan nodes on pocketed items so scanner only targets visible held scrap
+            var pocketedScanNodes = scrap.GetComponentsInChildren<ScanNodeProperties>(true);
+            if (pocketedScanNodes != null)
+            {
+                foreach (var sn in pocketedScanNodes) if (sn != null) sn.enabled = false;
+            }
+        }
+
+        if (scrap.NetworkObject != null)
+        {
+            GloballyProcessedScrapIds.Add(scrap.NetworkObject.NetworkObjectId);
+        }
+        if (!_ignoredItems.Contains(scrap))
+        {
+            _ignoredItems.Add(scrap);
         }
     }
 
@@ -1204,15 +1462,20 @@ public class MaskedScrapManager : MonoBehaviour
                       && StartOfRound.Instance.shipBounds.bounds.Contains(targetFloorPos);
         if (!inShip && IsNearShip(targetFloorPos, 5.0f)) inShip = true;
 
+        var mineshaftElevator = RoundManager.Instance != null && RoundManager.Instance.currentDungeonType == 4
+            ? (RoundManager.Instance.currentMineshaftElevator ?? UnityEngine.Object.FindObjectOfType<MineshaftElevatorController>())
+            : null;
+        bool inMineshaftElevator = mineshaftElevator != null && IsInsideMineshaftElevator(targetFloorPos);
+
         if (inShip && StartOfRound.Instance?.elevatorTransform != null)
         {
             scrap.transform.SetParent(StartOfRound.Instance.elevatorTransform, true);
             EnemyAI.SetItemInElevatorNonPlayer(true, true, scrap);
         }
-        else if (isElevatorStaged && StartOfRound.Instance?.elevatorTransform != null)
+        else if (inMineshaftElevator && mineshaftElevator != null && mineshaftElevator.elevatorPoint != null)
         {
-            scrap.transform.SetParent(StartOfRound.Instance.elevatorTransform, true);
-            EnemyAI.SetItemInElevatorNonPlayer(false, true, scrap);
+            scrap.transform.SetParent(mineshaftElevator.elevatorPoint, true);
+            EnemyAI.SetItemInElevatorNonPlayer(false, false, scrap);
         }
         else
         {
@@ -1240,15 +1503,17 @@ public class MaskedScrapManager : MonoBehaviour
         if (vertOffset < 0.04f) vertOffset = 0.06f; // Safe minimum clearance
         Vector3 finalFloorPos = floorPoint + Vector3.up * vertOffset;
 
-        // ── 4. Full State Restoration (Mirroring BaboonBirdAI.DropScrap) ─────
+        // ── 4. Full State Restoration ─────────────────────────────────────────
         scrap.parentObject = null;
+        scrap.playerHeldBy = null;
         scrap.isHeld = false;
         scrap.isPocketed = false;
         scrap.isHeldByEnemy = false;
         scrap.grabbable = true;
         scrap.deactivated = false;
-        scrap.hasHitGround = false;
-        scrap.fallTime = 0f;
+        scrap.hasHitGround = true;
+        scrap.reachedFloorTarget = true;
+        scrap.fallTime = 1.0f; // CRITICAL: Eliminates FallWithCurve() division-by-zero and NaN transform corruption!
 
         scrap.EnablePhysics(true);
         scrap.EnableItemMeshes(true);
@@ -1257,40 +1522,102 @@ public class MaskedScrapManager : MonoBehaviour
         Transform parentT = scrap.transform.parent;
         if (parentT != null)
         {
-            scrap.startFallingPosition = parentT.InverseTransformPoint(scrap.transform.position);
+            scrap.startFallingPosition = parentT.InverseTransformPoint(finalFloorPos + Vector3.up * 0.15f);
             scrap.targetFloorPosition = parentT.InverseTransformPoint(finalFloorPos);
         }
         else
         {
-            scrap.startFallingPosition = scrap.transform.position;
+            scrap.startFallingPosition = finalFloorPos + Vector3.up * 0.15f;
             scrap.targetFloorPosition = finalFloorPos;
         }
 
         scrap.transform.position = finalFloorPos;
         scrap.floorYRot = UnityEngine.Random.Range(0, 360);
         scrap.DiscardItemFromEnemy();
+        scrap.OnPlaceObject();
 
         if (_masked != null)
         {
             scrap.isInFactory = !_masked.isOutside;
         }
 
-        PhoneyPlugin.Logger.LogInfo(
-            $"[ScrapManager] '{_masked?.gameObject.name}' placed '{scrap.itemProperties?.itemName ?? "Item"}' on floor at {finalFloorPos} (vertOffset: {vertOffset:F2}m, hitGround: {hit.collider != null}). Remaining inventory: {CarriedItems.Count}.");
-
-        // Only add to GloballyProcessedScrapIds if not staged for moving up the elevator or dropping at ladder!
-        bool isTemporarilyStaged = isElevatorStaged || isLadderStaged;
-        if (!isTemporarilyStaged)
+        // ── 5. Robust Layer, Collider & Interaction Tag Restoration ───────────
+        int propLayer = LayerMask.NameToLayer("Props");
+        if (propLayer >= 0)
         {
-            if (scrap.NetworkObject != null)
-            {
-                GloballyProcessedScrapIds.Add(scrap.NetworkObject.NetworkObjectId);
-            }
+            scrap.gameObject.layer = propLayer;
+        }
 
-            if (!_ignoredItems.Contains(scrap))
+        var colliders = scrap.GetComponentsInChildren<Collider>(true);
+        if (colliders != null)
+        {
+            for (int i = 0; i < colliders.Length; i++)
             {
-                _ignoredItems.Add(scrap);
+                var c = colliders[i];
+                if (c == null) continue;
+                if (c.GetComponent<ScanNodeProperties>() != null) continue;
+
+                c.enabled = true;
+                if (propLayer >= 0 && (c.gameObject.layer == LayerMask.NameToLayer("Enemies") || c.gameObject.layer == 0))
+                {
+                    c.gameObject.layer = propLayer;
+                }
+                if (!c.CompareTag("InteractTrigger") && !c.CompareTag("DoNotSet"))
+                {
+                    c.tag = "PhysicsProp";
+                }
             }
+        }
+
+        // ── 6. Robust ScanNodeProperties Repair ──────────────────────────────
+        // Completely prevents items from having nodeType 1 (threat / red box),
+        // ensures scrap displays as green box (nodeType 2) with valid price & name,
+        // and tools display as blue box (nodeType 0) with valid name.
+        bool isScrap = scrap.itemProperties != null && scrap.itemProperties.isScrap;
+        string displayName = scrap.itemProperties?.itemName ?? scrap.gameObject.name;
+        int scanLayer = LayerMask.NameToLayer("ScanNode");
+
+        var scanNodes = scrap.GetComponentsInChildren<ScanNodeProperties>(true);
+        if (scanNodes != null && scanNodes.Length > 0)
+        {
+            for (int i = 0; i < scanNodes.Length; i++)
+            {
+                var sn = scanNodes[i];
+                if (sn == null) continue;
+                sn.enabled = true;
+                sn.gameObject.SetActive(true);
+                if (scanLayer >= 0) sn.gameObject.layer = scanLayer;
+
+                sn.headerText = !string.IsNullOrEmpty(sn.headerText) ? sn.headerText : displayName;
+                sn.nodeType = isScrap ? 2 : 0; // 2 = Scrap (GREEN), 0 = Tool (BLUE). NEVER 1 (Threat/RED)!
+                if (isScrap)
+                {
+                    sn.scrapValue = scrap.scrapValue;
+                    sn.subText = $"Value: ${scrap.scrapValue}";
+                }
+                sn.minRange = 1;
+                sn.maxRange = Mathf.Max(13, sn.maxRange);
+                sn.requiresLineOfSight = true;
+
+                var snCol = sn.GetComponent<Collider>();
+                if (snCol != null) snCol.enabled = true;
+            }
+        }
+
+        scrap.customGrabTooltip = $"Grab {displayName} : [E]";
+
+        PhoneyPlugin.Logger.LogInfo(
+            $"[ScrapManager] '{_masked?.gameObject.name}' placed '{displayName}' on floor at {finalFloorPos} (vertOffset: {vertOffset:F2}m, hitGround: {hit.collider != null}). Remaining inventory: {CarriedItems.Count}.");
+
+        // Unconditionally add to GloballyProcessedScrapIds and _ignoredItems so mimics never loop on dropped loot!
+        if (scrap.NetworkObject != null)
+        {
+            GloballyProcessedScrapIds.Add(scrap.NetworkObject.NetworkObjectId);
+        }
+
+        if (!_ignoredItems.Contains(scrap))
+        {
+            _ignoredItems.Add(scrap);
         }
 
         // Promote next carried item to held hands/chest position
@@ -1300,6 +1627,11 @@ public class MaskedScrapManager : MonoBehaviour
             if (nextPrimary != null)
             {
                 AttachPrimaryItem(nextPrimary);
+                var primaryScanNodes = nextPrimary.GetComponentsInChildren<ScanNodeProperties>(true);
+                if (primaryScanNodes != null)
+                {
+                    foreach (var sn in primaryScanNodes) if (sn != null) sn.enabled = true;
+                }
                 PhoneyPlugin.Logger.LogInfo(
                     $"[ScrapManager] Promoted next pocketed item '{nextPrimary.itemProperties?.itemName ?? "Item"}' to held position.");
             }
@@ -1316,7 +1648,6 @@ public class MaskedScrapManager : MonoBehaviour
         }
     }
 
-
     /// <summary>
     /// Cycles through carried inventory items, swapping which item is actively held in hands.
     /// Only works if carrying multiple items and the current held item is NOT a two-handed item.
@@ -1327,8 +1658,8 @@ public class MaskedScrapManager : MonoBehaviour
     {
         if (CarriedItems.Count <= 1 || _masked == null) return false;
 
-        // Two-handed items cannot be cycled away from — player must hold it in both hands!
-        if (HeldScrap != null && HeldScrap.itemProperties != null && HeldScrap.itemProperties.twoHanded)
+        // Two-handed items cannot be cycled away from or into pockets — player must hold it in both hands!
+        if (IsHoldingTwoHanded || IsCarryingTwoHanded || (HeldScrap != null && IsItemTwoHanded(HeldScrap)))
             return false;
 
         CycleInventoryLocally();
@@ -1441,20 +1772,31 @@ public class MaskedScrapManager : MonoBehaviour
             scrap.SetScrapValue(newValue);
         }
 
-        var scanNodes = scrap.GetComponentsInChildren<ScanNodeProperties>();
+        var scanNodes = scrap.GetComponentsInChildren<ScanNodeProperties>(true);
         if (scanNodes != null && scanNodes.Length > 0)
         {
+            int scanLayer = LayerMask.NameToLayer("ScanNode");
             foreach (var scanNode in scanNodes)
             {
                 if (scanNode != null)
                 {
+                    scanNode.enabled = true;
+                    scanNode.gameObject.SetActive(true);
+                    if (scanLayer >= 0) scanNode.gameObject.layer = scanLayer;
+
                     scanNode.headerText = displayName;
+                    scanNode.nodeType = isScrap ? 2 : 0; // 2 = Scrap (GREEN), 0 = Tool (BLUE). NEVER 1 (Threat/RED)!
                     if (isScrap)
                     {
                         scanNode.scrapValue = newValue;
                         scanNode.subText = $"Value: ${newValue}";
-                        scanNode.nodeType = 2; // Always enforce scrap node type so scanner displays green box & value!
                     }
+                    scanNode.minRange = 1;
+                    scanNode.maxRange = Mathf.Max(13, scanNode.maxRange);
+                    scanNode.requiresLineOfSight = true;
+
+                    var col = scanNode.GetComponent<Collider>();
+                    if (col != null) col.enabled = true;
                 }
             }
         }

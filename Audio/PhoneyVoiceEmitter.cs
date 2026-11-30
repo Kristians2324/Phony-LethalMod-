@@ -41,12 +41,15 @@ public class PhoneyVoiceEmitter : MonoBehaviour
         voiceObj.transform.SetParent(maskedEnemy.transform, false);
         voiceObj.transform.localPosition = Vector3.up * 1.5f; // Mouth/head level
         _voiceAudioSource = voiceObj.AddComponent<AudioSource>();
+        _voiceAudioSource.spatialize = false;
         _voiceAudioSource.spatialBlend = 1.0f;
-        _voiceAudioSource.minDistance = 2.5f;
-        _voiceAudioSource.maxDistance = 28f;
+        _voiceAudioSource.dopplerLevel = 0f;
+        _voiceAudioSource.minDistance = 4.0f;
+        _voiceAudioSource.maxDistance = 32f;
         _voiceAudioSource.rolloffMode = AudioRolloffMode.Linear;
         _voiceAudioSource.playOnAwake = false;
         _voiceAudioSource.loop = false;
+        _voiceAudioSource.volume = 1.0f;
 
         // Demonic Audio DSP filters (active only during AmbushStrike attack phase)
         _distortionFilter = voiceObj.AddComponent<AudioDistortionFilter>();
@@ -152,14 +155,14 @@ public class PhoneyVoiceEmitter : MonoBehaviour
             if (demonic)
             {
                 _voiceAudioSource.pitch = Mathf.Clamp(PhoneyPlugin.DemonicVoicePitch.Value, 0.55f, 0.90f);
-                _voiceAudioSource.volume = 1.25f;
-                _voiceAudioSource.maxDistance = 35f;
+                _voiceAudioSource.volume = 1.0f;
+                _voiceAudioSource.maxDistance = 38f;
             }
             else
             {
                 _voiceAudioSource.pitch = 1.0f;
                 _voiceAudioSource.volume = 1.0f;
-                _voiceAudioSource.maxDistance = 28f;
+                _voiceAudioSource.maxDistance = 32f;
             }
         }
 
@@ -363,6 +366,11 @@ public class PhoneyVoiceEmitter : MonoBehaviour
 
         if (_voiceAudioSource != null && unityClip != null)
         {
+            if (_voiceAudioSource.isPlaying)
+            {
+                _voiceAudioSource.Stop();
+            }
+
             ApplyDemonicEffects(_isDemonicMode);
 
             _voiceAudioSource.loop = false;
@@ -372,7 +380,7 @@ public class PhoneyVoiceEmitter : MonoBehaviour
             {
                 float basePitch = PhoneyPlugin.DemonicVoicePitch.Value;
                 _voiceAudioSource.pitch = UnityEngine.Random.Range(basePitch - 0.04f, basePitch + 0.04f);
-                _voiceAudioSource.volume = 1.25f;
+                _voiceAudioSource.volume = 1.0f;
             }
             else
             {

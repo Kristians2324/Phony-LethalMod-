@@ -51,10 +51,27 @@ public class MaskedEnemyPatch
         // ── 1. Pick impersonation target ──────────────────────────────────────
         PhoneyPlugin.Logger.LogInfo("[MaskedPatch] Step 1: Finding impersonation target...");
         PlayerControllerB? targetPlayer = __instance.mimickingPlayer;
+        bool hasHostSyncedTarget = false;
 
-        if (targetPlayer == null || ((!targetPlayer.isPlayerControlled && !targetPlayer.isPlayerDead) && targetPlayer != StartOfRound.Instance?.localPlayerController))
+        if (__instance.NetworkObject != null &&
+            Phoney.Network.PhoneyNetworkManager.Instance.TryConsumePendingImpersonation(__instance.NetworkObject.NetworkObjectId, out ulong syncedSteamId))
         {
-            PhoneyPlugin.Logger.LogInfo("[MaskedPatch]   mimickingPlayer is null/invalid — scanning players (living and dead)...");
+            var syncedPlayer = StartOfRound.Instance?.allPlayerScripts?
+                .FirstOrDefault(p => p != null && p.playerSteamId == syncedSteamId);
+            if (syncedPlayer != null)
+            {
+                targetPlayer = syncedPlayer;
+                hasHostSyncedTarget = true;
+                PhoneyPlugin.Logger.LogInfo($"[MaskedPatch]   Applied host-synced impersonation target: '{targetPlayer.playerUsername}'");
+            }
+        }
+
+        var takenIds = MimicHiveMind.Instance.GetCurrentlyImpersonatedSteamIds();
+        bool targetAlreadyTaken = !hasHostSyncedTarget && targetPlayer != null && takenIds.Contains(targetPlayer.playerSteamId);
+
+        if (targetPlayer == null || targetAlreadyTaken || ((!targetPlayer.isPlayerControlled && !targetPlayer.isPlayerDead) && targetPlayer != StartOfRound.Instance?.localPlayerController))
+        {
+            PhoneyPlugin.Logger.LogInfo($"[MaskedPatch]   Selecting impersonation target (takenByOtherMimic={targetAlreadyTaken}) — scanning players (living and dead)...");
             var candidates = StartOfRound.Instance?.allPlayerScripts?
                 .Where(p => p != null && (p.isPlayerControlled || p.isPlayerDead || p == StartOfRound.Instance.localPlayerController) && p.playerSteamId != 0)
                 .ToList();
@@ -62,12 +79,16 @@ public class MaskedEnemyPatch
             PhoneyPlugin.Logger.LogInfo($"[MaskedPatch]   Eligible players found: {candidates?.Count ?? 0}");
             if (candidates != null && candidates.Count > 0)
             {
+                // Hive-mind disguise de-confliction: prefer players not already impersonated by another active mimic!
+                var untaken = candidates.Where(p => !takenIds.Contains(p.playerSteamId)).ToList();
+                var pool = untaken.Count > 0 ? untaken : candidates;
+
                 // Prefer players who have recorded voice clips in ClipVault (living or dead!)
-                var withClips = candidates.Where(p => ClipVault.Instance.GetClipCountForPlayer(p.playerSteamId) > 0).ToList();
+                var withClips = pool.Where(p => ClipVault.Instance.GetClipCountForPlayer(p.playerSteamId) > 0).ToList();
                 targetPlayer = withClips.Count > 0
                     ? withClips[UnityEngine.Random.Range(0, withClips.Count)]
-                    : candidates[UnityEngine.Random.Range(0, candidates.Count)];
-                PhoneyPlugin.Logger.LogInfo($"[MaskedPatch]   Selected target: '{targetPlayer.playerUsername}' (steamId={targetPlayer.playerSteamId}, dead={targetPlayer.isPlayerDead}, clips={ClipVault.Instance.GetClipCountForPlayer(targetPlayer.playerSteamId)})");
+                    : pool[UnityEngine.Random.Range(0, pool.Count)];
+                PhoneyPlugin.Logger.LogInfo($"[MaskedPatch]   Selected target: '{targetPlayer.playerUsername}' (steamId={targetPlayer.playerSteamId}, dead={targetPlayer.isPlayerDead}, untaken={untaken.Count > 0}, clips={ClipVault.Instance.GetClipCountForPlayer(targetPlayer.playerSteamId)})");
             }
         }
         else
@@ -164,6 +185,7 @@ public class MaskedEnemyPatch
         if (NetworkManager.Singleton?.IsServer == true || NetworkManager.Singleton?.IsHost == true)
         {
             __instance.SetHandsOutClientRpc(false);
+            Phoney.Network.PhoneyNetworkManager.Instance.BroadcastImpersonation(__instance, targetPlayer.playerSteamId);
         }
 
         __instance.StopSearch(__instance.searchForPlayers);
@@ -702,6 +724,14 @@ public class MaskedEnemyPatch
                 }
             }
 
+            // Suppress instant kill if mimic just emerged through a door (fair escape chance!)
+            if (ai.IsDoorEmergenceGraceActive)
+            {
+                PhoneyPlugin.Logger.LogInfo(
+                    $"[MaskedPatch] OnCollideWithPlayer: Suppressing kill — mimic just emerged through door (grace active for {ai.DoorEmergenceGraceRemaining:F2}s).");
+                return false;
+            }
+
             var player = other.GetComponent<PlayerControllerB>()
                          ?? other.GetComponentInParent<PlayerControllerB>();
             if (player != null && !player.isPlayerDead && !__instance.inKillAnimation && !__instance.startingKillAnimationLocalClient)
@@ -795,7 +825,12 @@ public class MaskedEnemyPatch
         if (__instance == null) return;
         PhoneyPlugin.Logger.LogInfo($"[MaskedPatch] KillEnemy on '{__instance.gameObject.name}' — unregistering emitter, destroying visual props, and dropping scrap.");
         __instance.GetComponent<MaskedHeldItemHolder>()?.DestroyAllProps();
-        __instance.GetComponent<MaskedScrapManager>()?.DropHeldScrapImmediately();
+        var scrapMgr = __instance.GetComponent<MaskedScrapManager>();
+        if (scrapMgr != null)
+        {
+            scrapMgr.DropHeldScrapImmediately();
+            scrapMgr.RestoreMimicThreatScanNodes();
+        }
         var emitter = __instance.gameObject.GetComponent<PhoneyVoiceEmitter>();
         if (emitter != null)
         {

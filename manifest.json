@@ -1,0 +1,9 @@
+{
+    "name": "Phoney",
+    "version_number": "1.0.2",
+    "website_url": "",
+    "description": "Transforms Masked enemies into conversational, deceptive crewmates that record and speak your friends' real voices, loot scrap, use doors/ladders/elevators, and coordinate via a Mimic Hive-Mind.",
+    "dependencies": [
+        "BepInEx-BepInExPack-5.4.2100"
+    ]
+}

@@ -45,3 +45,4 @@ C:\Users\USER\Documents\Lethal mods\Phoney\bin\Debug\netstandard2.1\com.user.pho
 C:\Users\USER\Documents\Lethal mods\Phoney\obj\Debug\netstandard2.1\com.user.phoney.dll
 C:\Users\USER\Documents\Lethal mods\Phoney\bin\Debug\netstandard2.1\Whisper.net.dll
 C:\Users\USER\Documents\Lethal mods\Phoney\obj\Debug\netstandard2.1\Phoney.csproj.Up2Date
+c:\Users\USER\Documents\Lethal mods\Phoney\obj\Debug\netstandard2.1\Phoney.sourcelink.json

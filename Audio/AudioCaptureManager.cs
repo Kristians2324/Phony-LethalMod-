@@ -121,9 +121,51 @@ public class AudioCaptureManager
             return;
         }
 
-        foreach (var emitter in _activeEmitters)
+        // If the player is accusing a mimic ("that's a mimic", "fake", etc.), notify all nearby emitters so any accused mimic reacts!
+        if (DialogueBrain.Instance.IsAccusingMimic(transcript, out _))
         {
-            emitter.OnHeardPlayerSpeech(transcript, player);
+            foreach (var emitter in _activeEmitters)
+            {
+                emitter.OnHeardPlayerSpeech(transcript, player);
+            }
+            return;
+        }
+
+        // Speech de-confliction: if multiple mimics are within earshot (22m) of the speaking player,
+        // pick the single best responder (preferring a mimic not impersonating the speaker, closest first)
+        // so two mimics standing together don't talk over each other simultaneously!
+        PhoneyVoiceEmitter? bestResponder = null;
+        float bestScore = float.MaxValue;
+
+        if (player != null)
+        {
+            foreach (var emitter in _activeEmitters)
+            {
+                if (emitter == null || emitter.MaskedEnemy == null || emitter.MaskedEnemy.isEnemyDead) continue;
+                float dist = Vector3.Distance(emitter.transform.position, player.transform.position);
+                if (dist > 22f || !emitter.CanSpeak) continue;
+
+                // Strongly prefer a mimic that is NOT impersonating the speaking player himself
+                bool impersonatingSpeaker = emitter.ImpersonatedSteamId != 0 && emitter.ImpersonatedSteamId == player.playerSteamId;
+                float score = dist + (impersonatingSpeaker ? 100f : 0f);
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestResponder = emitter;
+                }
+            }
+        }
+
+        if (bestResponder != null)
+        {
+            bestResponder.OnHeardPlayerSpeech(transcript, player);
+        }
+        else
+        {
+            foreach (var emitter in _activeEmitters)
+            {
+                emitter.OnHeardPlayerSpeech(transcript, player);
+            }
         }
     }
 

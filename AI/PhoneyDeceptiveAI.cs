@@ -81,6 +81,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
     private float              _subStateTimer;
     private Vector3            _currentRoomTarget;
     private GrabbableObject?   _targetScrap;
+    public  Vector3            CurrentRoomTarget => _currentRoomTarget;
+    public  GrabbableObject?   CurrentTargetScrap => _targetScrap;
     private ScrapDeliveryPlan  _deliveryPlan = ScrapDeliveryPlan.None;
     private Vector3            _scrapDropTarget;
     private bool               _hasGreetedPlayer;
@@ -108,11 +110,15 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         }
     }
 
-    private const float WalkSpeed              = 4.6f;
-    private const float UndercoverSprintSpeed  = 9.8f;
-    public float AmbushJogSpeed    => PhoneyPlugin.AmbushJogSpeed != null ? PhoneyPlugin.AmbushJogSpeed.Value : 5.2f;
-    public float AmbushSprintSpeed => PhoneyPlugin.AmbushSprintSpeed != null ? PhoneyPlugin.AmbushSprintSpeed.Value : 8.0f;
+    public float WalkSpeed             => PhoneyPlugin.FriendlyWalkSpeed != null ? PhoneyPlugin.FriendlyWalkSpeed.Value : 4.5f;
+    public float UndercoverSprintSpeed => PhoneyPlugin.FriendlySprintSpeed != null ? PhoneyPlugin.FriendlySprintSpeed.Value : 9.2f;
+    public float AmbushJogSpeed        => PhoneyPlugin.AmbushJogSpeed != null ? PhoneyPlugin.AmbushJogSpeed.Value : 3.6f;
+    public float AmbushSprintSpeed     => PhoneyPlugin.AmbushSprintSpeed != null ? PhoneyPlugin.AmbushSprintSpeed.Value : 7.8f;
     private bool _isLateNightPermaAggressive = false;
+
+    private float _doorEmergenceGraceUntil = 0f;
+    public bool IsDoorEmergenceGraceActive => Time.time < _doorEmergenceGraceUntil;
+    public float DoorEmergenceGraceRemaining => Mathf.Max(0f, _doorEmergenceGraceUntil - Time.time);
 
     private float _stamina       = 1.0f;
     private bool  _isSprinting   = false;
@@ -143,19 +149,233 @@ public class PhoneyDeceptiveAI : MonoBehaviour
     // ─── Mineshaft Elevator Integration ───────────────────────────────────────
 
     private float _elevatorCooldownTime;
+    private float _enteredElevatorCarTime;
+    private float _elevatorThresholdStuckTimer;
+    private float _minFloorStayUntil;
 
     /// <summary>
-    /// Wrapper around Masked.UseElevator that prevents spam-calling every frame.
-    /// Enforces a 5-second cooldown between elevator requests.
+    /// Checks if the mimic is physically inside the Mineshaft elevator car.
+    /// Uses bounds and horizontal/vertical distance to elevatorInsidePoint so NavMesh offsets never miss.
     /// </summary>
-    private void SafeUseElevator(bool goUp)
+    public bool IsInsideElevatorCar(MineshaftElevatorController? elevator)
     {
-        if (Masked == null) return;
-        if (Time.time < _elevatorCooldownTime) return;
-        _elevatorCooldownTime = Time.time + 5.0f;
-        PhoneyPlugin.Logger.LogInfo(
-            $"[DeceptiveAI] '{Masked.gameObject.name}' requesting elevator (goUp={goUp}). Next request allowed in 5s.");
-        Masked.UseElevator(goUp);
+        if (Masked == null || elevator == null) return false;
+        if (Masked.IsInsideMineshaftElevator(transform.position)) return true;
+        if (elevator.elevatorBounds != null && elevator.elevatorBounds.bounds.Contains(transform.position)) return true;
+        if (elevator.elevatorInsidePoint != null)
+        {
+            Vector3 p = transform.position;
+            Vector3 ins = elevator.elevatorInsidePoint.position;
+            float hDist = Vector2.Distance(new Vector2(p.x, p.z), new Vector2(ins.x, ins.z));
+            float vDist = Mathf.Abs(p.y - ins.y);
+            if (hDist <= 1.55f && vDist <= 3.0f) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Deterministic, multi-mimic coordinated Mineshaft elevator controller.
+    /// Replaces vanilla Masked.UseElevator (which gets stuck on floor-level PathIsIntersectedByLineOfSight
+    /// checks at the elevator threshold and causes opposite-floor mimics to ping-pong the elevator).
+    /// Returns true while actively approaching, waiting for, boarding, or riding the elevator.
+    /// </summary>
+    private bool RideMineshaftElevator(bool wantToGoUp)
+    {
+        if (Masked == null) return false;
+        var elevator = GetMineshaftElevator();
+        if (elevator == null) return false;
+
+        MimicHiveMind.Instance.UpdateElevatorObservation(elevator);
+
+        bool mimicOnUpper = IsOnMineshaftUpperFloor();
+        bool isInsideCar = IsInsideElevatorCar(elevator);
+
+        // 1. Already on the desired floor!
+        if (mimicOnUpper == wantToGoUp)
+        {
+            if (isInsideCar)
+            {
+                if (!elevator.elevatorFinishedMoving || !elevator.elevatorDoorOpen)
+                {
+                    // Still finishing arrival animation / door opening: stand still inside car
+                    NavMeshUtil.SafeSetStopped(Masked.agent, true);
+                    NavMeshUtil.SafeSetVelocity(Masked.agent, Vector3.zero);
+                    return true;
+                }
+
+                // Door is open at our destination floor! Step out of the elevator car!
+                Vector3 exitPos = mimicOnUpper
+                    ? (elevator.elevatorTopPoint != null ? elevator.elevatorTopPoint.position : transform.position + transform.forward * 2.5f)
+                    : (elevator.elevatorBottomPoint != null ? elevator.elevatorBottomPoint.position : transform.position + transform.forward * 2.5f);
+
+                _enteredElevatorCarTime = 0f;
+                _elevatorThresholdStuckTimer = 0f;
+                _minFloorStayUntil = Time.time + 15.0f;
+                MimicHiveMind.Instance.ClearElevatorIntent(this);
+
+                NavMeshUtil.SafeSetStopped(Masked.agent, false);
+                UpdateStaminaAndSpeed(exitPos);
+                SetDestinationSafe(exitPos);
+                return false;
+            }
+
+            _enteredElevatorCarTime = 0f;
+            _elevatorThresholdStuckTimer = 0f;
+            MimicHiveMind.Instance.ClearElevatorIntent(this);
+            return false;
+        }
+
+        // 2. On the opposite floor and need to ride the elevator to (wantToGoUp ? Upper : Bottom)
+        MimicHiveMind.Instance.ReportElevatorIntent(this, wantToGoUp, mimicOnUpper, isInsideCar);
+
+        Vector3 insidePos = elevator.elevatorInsidePoint != null
+            ? elevator.elevatorInsidePoint.position
+            : (elevator.elevatorPoint != null ? elevator.elevatorPoint.position : elevator.transform.position);
+
+        Vector3 waitPos = mimicOnUpper
+            ? (elevator.elevatorTopPoint != null ? elevator.elevatorTopPoint.position : elevator.transform.position)
+            : (elevator.elevatorBottomPoint != null ? elevator.elevatorBottomPoint.position : elevator.transform.position);
+
+        // 2A. Currently inside the elevator car!
+        if (isInsideCar)
+        {
+            _elevatorThresholdStuckTimer = 0f;
+            if (_enteredElevatorCarTime <= 0f)
+            {
+                _enteredElevatorCarTime = Time.time;
+            }
+
+            if (!elevator.elevatorFinishedMoving)
+            {
+                // Elevator is moving us to the target floor: stand still inside car
+                NavMeshUtil.SafeSetStopped(Masked.agent, true);
+                NavMeshUtil.SafeSetVelocity(Masked.agent, Vector3.zero);
+                return true;
+            }
+
+            // Elevator is stationary with us inside: make sure we are centered inside the car
+            float horizDistToCenter = Vector2.Distance(
+                new Vector2(transform.position.x, transform.position.z),
+                new Vector2(insidePos.x, insidePos.z));
+
+            if (horizDistToCenter > 0.95f)
+            {
+                if (Masked.agent != null && Masked.agent.isOnNavMesh)
+                    Masked.agent.stoppingDistance = 0f;
+                NavMeshUtil.SafeSetStopped(Masked.agent, false);
+                UpdateStaminaAndSpeed(insidePos);
+                SetDestinationSafe(insidePos);
+            }
+            else
+            {
+                NavMeshUtil.SafeSetStopped(Masked.agent, true);
+                NavMeshUtil.SafeSetVelocity(Masked.agent, Vector3.zero);
+                Masked.LookAtPosition(new Vector3(waitPos.x, transform.position.y + 1.4f, waitPos.z), 0.5f);
+            }
+
+            // Hold the elevator for up to 4.5s if a partner mimic on the same floor is walking over to carpool with us!
+            float waitedSeconds = Time.time - _enteredElevatorCarTime;
+            if (MimicHiveMind.Instance.ShouldWaitForPartnerToBoard(this, elevator, wantToGoUp, mimicOnUpper, waitedSeconds))
+            {
+                return true;
+            }
+
+            // Press the inside elevator button to depart!
+            if (elevator.elevatorDoorOpen && Time.time >= _elevatorCooldownTime)
+            {
+                bool needDirectionSwitch = (wantToGoUp && elevator.elevatorMovingDown) || (!wantToGoUp && !elevator.elevatorMovingDown);
+                if (needDirectionSwitch)
+                {
+                    _elevatorCooldownTime = Time.time + 4.0f;
+                    _minFloorStayUntil = Time.time + 28.0f;
+                    MimicHiveMind.Instance.NotifyElevatorDeparting(this, wantToGoUp);
+                    PhoneyPlugin.Logger.LogInfo(
+                        $"[Elevator] '{Masked.gameObject.name}' boarded Mineshaft elevator and pressed inside button (going {(wantToGoUp ? "UP" : "DOWN")})!");
+                    elevator.PressElevatorButtonOnServer(true);
+                }
+            }
+
+            return true;
+        }
+
+        // 2B. Outside the elevator car: check if the elevator is stationary at OUR floor!
+        _enteredElevatorCarTime = 0f;
+        bool elevatorAtOurFloor = elevator.elevatorFinishedMoving &&
+                                  (MimicHiveMind.IsElevatorAtUpperFloor(elevator) == mimicOnUpper);
+
+        if (elevatorAtOurFloor && elevator.elevatorDoorOpen && !elevator.elevatorCalled)
+        {
+            // Elevator is open at our floor! Walk directly into the elevator car!
+            if (Masked.agent != null && Masked.agent.isOnNavMesh)
+            {
+                Masked.agent.stoppingDistance = 0f;
+            }
+            NavMeshUtil.SafeSetStopped(Masked.agent, false);
+            UpdateStaminaAndSpeed(insidePos);
+            SetDestinationSafe(insidePos);
+
+            // Safeguard against NavMesh doorway seam stalling the agent right at the open elevator threshold
+            float horizDistToCar = Vector2.Distance(
+                new Vector2(transform.position.x, transform.position.z),
+                new Vector2(insidePos.x, insidePos.z));
+
+            if (horizDistToCar <= 3.6f && Masked.agent != null && Masked.agent.velocity.sqrMagnitude < 0.08f)
+            {
+                if (_elevatorThresholdStuckTimer <= 0f)
+                {
+                    _elevatorThresholdStuckTimer = Time.time;
+                }
+                else if (Time.time - _elevatorThresholdStuckTimer >= 1.15f)
+                {
+                    _elevatorThresholdStuckTimer = 0f;
+                    PhoneyPlugin.Logger.LogInfo(
+                        $"[Elevator] '{Masked.gameObject.name}' stepped across elevator threshold into car at {insidePos}.");
+                    NavMeshUtil.SafeWarp(Masked.agent, insidePos);
+                    transform.position = insidePos;
+                    Masked.serverPosition = insidePos;
+                }
+            }
+            else
+            {
+                _elevatorThresholdStuckTimer = 0f;
+            }
+
+            return true;
+        }
+
+        // 2C. Elevator is on the OTHER floor or currently in motion: wait calmly at our floor's call station
+        _elevatorThresholdStuckTimer = 0f;
+        float distToWait = Vector3.Distance(transform.position, waitPos);
+        if (distToWait > 2.1f)
+        {
+            NavMeshUtil.SafeSetStopped(Masked.agent, false);
+            UpdateStaminaAndSpeed(waitPos);
+            SetDestinationSafe(waitPos);
+        }
+        else
+        {
+            // Stand calmly at waiting spot watching the elevator gate
+            NavMeshUtil.SafeSetStopped(Masked.agent, true);
+            NavMeshUtil.SafeSetVelocity(Masked.agent, Vector3.zero);
+            Masked.LookAtPosition(new Vector3(insidePos.x, transform.position.y + 1.4f, insidePos.z), 0.5f);
+
+            // Only call the elevator ONCE when it is stationary at the opposite floor and not yielded to our partner mimic!
+            if (!elevatorAtOurFloor &&
+                elevator.elevatorFinishedMoving &&
+                elevator.elevatorDoorOpen &&
+                !elevator.elevatorCalled &&
+                Time.time >= _elevatorCooldownTime &&
+                !MimicHiveMind.Instance.ShouldYieldElevatorCall(this, elevator, wantToGoUp, mimicOnUpper))
+            {
+                _elevatorCooldownTime = Time.time + 16.0f;
+                MimicHiveMind.Instance.NotifyElevatorCalled(this, wantToGoUp);
+                PhoneyPlugin.Logger.LogInfo(
+                    $"[Elevator] '{Masked.gameObject.name}' called Mineshaft elevator to {(mimicOnUpper ? "UPPER" : "BOTTOM")} floor (wantToGoUp={wantToGoUp}). Waiting for arrival.");
+                elevator.CallElevatorOnServer(wantToGoUp);
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -257,6 +477,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         _nextParanoiaCheckTime = Time.time + PhoneyPlugin.ParanoiaIntervalSeconds.Value;
         _isHostilePrimed = false;
         _ambientChatterTimer = Time.time + UnityEngine.Random.Range(30f, 45f);
+
+        MimicHiveMind.Instance.Register(this);
 
         SetSubState(UndercoverSubState.SeekingPlayer, "Initial setup");
         TransitionTo(MimicPhase.UndercoverLooting);
@@ -462,6 +684,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 _bloodyReveal ??= Masked.GetComponent<PhoneyBloodyReveal>();
                 if (PhoneyPlugin.EnableBloodyReveal.Value)
                     _bloodyReveal?.TriggerBloodyReveal();
+
+                MimicHiveMind.Instance.BroadcastAmbushTriggered(this, TargetPlayer, "AmbushStrike initiated");
                 break;
 
 
@@ -672,6 +896,9 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             Masked.elevatorScript = GetMineshaftElevator();
         }
 
+        // Share live player sightings with the Mimic Hive-Mind
+        ShareVisiblePlayerSightings();
+
         switch (CurrentPhase)
         {
             case MimicPhase.UndercoverLooting:
@@ -816,6 +1043,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 break;
         }
 
+        // Cooperative mimic-to-mimic banter: if two undercover mimics pass near each other within earshot of a player,
+        // they can hold a brief 2-part conversation using their impersonated voices!
+        MimicHiveMind.Instance.TryTriggerMimicToMimicBanter(this);
+
         // Ambient proactive banter: mimic occasionally speaks unfiltered comments while exploring near player
         if (Time.time >= _ambientChatterTimer)
         {
@@ -886,7 +1117,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         }
         else
         {
-            weightFactor = Mathf.Clamp(1.0f / (1.0f + extraWeight * 0.35f), 0.70f, 1.0f);
+            // Vanilla Lethal Company player weight divisor: movementSpeed / carryWeight
+            weightFactor = Mathf.Clamp(1.0f / totalWeight, 0.10f, 1.0f);
         }
 
         float targetSpeed;
@@ -905,17 +1137,57 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             float sprintBase = AmbushSprintSpeed;
             float jogBase = AmbushJogSpeed;
 
-            if (elapsed < 1.6f)
+            if (elapsed < 1.6f || IsDoorEmergenceGraceActive)
             {
+                // Reaction window (first 0.5s after 1.1s transform or post-door emergence grace): recovery jog, hands lunging out, full stamina
+                _ambushStamina = 1.0f;
+                _isAmbushBurst = false;
                 targetSpeed = jogBase * weightFactor;
-            }
-            else if (_isAmbushBurst)
-            {
-                targetSpeed = sprintBase * weightFactor;
             }
             else
             {
-                targetSpeed = jogBase * weightFactor;
+                if (isServer)
+                {
+                    float sprintDur = Mathf.Max(1.5f, PhoneyPlugin.AmbushSprintDuration != null ? PhoneyPlugin.AmbushSprintDuration.Value : 3.8f);
+                    float breatherDur = Mathf.Max(1.5f, PhoneyPlugin.AmbushBreatherDuration != null ? PhoneyPlugin.AmbushBreatherDuration.Value : 3.2f);
+
+                    float drainRate = 1.0f / sprintDur;
+                    float recoverRate = 1.0f / breatherDur;
+
+                    bool isMoving = Masked.agent != null && Masked.agent.velocity.sqrMagnitude > 0.15f && !Masked.agent.isStopped;
+
+                    if (_isAmbushBurst)
+                    {
+                        // Active sprint burst: drains stamina while moving
+                        if (isMoving)
+                        {
+                            _ambushStamina = Mathf.Clamp01(_ambushStamina - Time.deltaTime * drainRate);
+                        }
+
+                        // Stamina depleted: drop to recovery jog to catch breath!
+                        if (_ambushStamina <= 0.05f)
+                        {
+                            _isAmbushBurst = false;
+                            PhoneyPlugin.Logger.LogInfo(
+                                $"[Pursuit] '{Masked.gameObject.name}' sprint stamina DEPLETED ({_ambushStamina:P0})! Catching breath in recovery jog ({jogBase:F1} m/s for {breatherDur:F1}s).");
+                        }
+                    }
+                    else
+                    {
+                        // Recovery breather: catch breath
+                        _ambushStamina = Mathf.Clamp01(_ambushStamina + Time.deltaTime * recoverRate);
+
+                        // Fully caught breath: surge into next sprint burst!
+                        if (_ambushStamina >= 0.95f)
+                        {
+                            _isAmbushBurst = true;
+                            PhoneyPlugin.Logger.LogInfo(
+                                $"[Pursuit] '{Masked.gameObject.name}' stamina RECHARGED ({_ambushStamina:P0})! Burst sprinting after target ({sprintBase:F1} m/s for {sprintDur:F1}s)!");
+                        }
+                    }
+                }
+
+                targetSpeed = (_isAmbushBurst ? sprintBase : jogBase) * weightFactor;
             }
         }
         else
@@ -926,7 +1198,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             {
                 _isSprinting = false;
                 // Fast recovery while paused, crouching, or picking up loot
-                _stamina = Mathf.Clamp01(_stamina + Time.deltaTime * 0.48f);
+                _stamina = Mathf.Clamp01(_stamina + Time.deltaTime * 0.14f);
                 targetSpeed = 0f;
             }
             else
@@ -936,7 +1208,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                     ? Vector3.Distance(transform.position, _currentNavDestination)
                     : (Masked.agent.hasPath && !Masked.agent.pathPending ? Masked.agent.remainingDistance : Vector3.Distance(transform.position, Masked.destination));
 
-                bool isHeavy = extraWeight > 0.85f;
+                bool isHeavy = extraWeight > 1.6f;
                 bool isMoving = Masked.agent.velocity.sqrMagnitude > 0.15f;
 
                 if (isServer)
@@ -948,7 +1220,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                         if (distToDest > 2.5f && _stamina > 0.25f && !isHeavy && Time.time >= _sprintBreatherUntil && isMoving && hasValidPath)
                         {
                             _isSprinting = true;
-                            _sprintBurstEndTime = Time.time + UnityEngine.Random.Range(3.5f, 6.5f);
+                            // Sprint burst duration scales inversely with weight: heavy loads produce shorter bursts
+                            float maxBurst = Mathf.Clamp(6.0f / totalWeight, 1.5f, 6.0f);
+                            float minBurst = Mathf.Clamp(3.0f / totalWeight, 1.0f, 3.5f);
+                            _sprintBurstEndTime = Time.time + UnityEngine.Random.Range(minBurst, maxBurst);
                         }
                     }
                     else
@@ -960,20 +1235,21 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                             // If burst ended naturally and still traveling to a distant destination, take a short breather walk
                             if (distToDest > 3.0f && _stamina > 0.15f)
                             {
-                                _sprintBreatherUntil = Time.time + UnityEngine.Random.Range(0.8f, 1.4f);
+                                _sprintBreatherUntil = Time.time + UnityEngine.Random.Range(1.0f, 2.0f) * Mathf.Sqrt(totalWeight);
                             }
                         }
                     }
 
-                    // Smooth frame-by-frame stamina simulation
+                    // Smooth frame-by-frame stamina simulation matching vanilla player physics:
+                    // Vanilla: sprintMeter -= (Time.deltaTime / 11f) * carryWeight
                     if (_isSprinting)
                     {
-                        float drainMultiplier = 1.0f + extraWeight * 1.2f;
-                        _stamina = Mathf.Clamp01(_stamina - Time.deltaTime * 0.09f * drainMultiplier);
+                        _stamina = Mathf.Clamp01(_stamina - (Time.deltaTime / 11.0f) * totalWeight);
                     }
                     else
                     {
-                        float recoverRate = isMoving ? 0.30f : 0.48f;
+                        float baseRecovery = isMoving ? 0.075f : 0.14f;
+                        float recoverRate = baseRecovery / Mathf.Sqrt(totalWeight);
                         _stamina = Mathf.Clamp01(_stamina + Time.deltaTime * recoverRate);
                     }
                 }
@@ -996,9 +1272,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         {
             // Use hysteresis to prevent rapid animation / RPC toggling:
             // SqrMagnitude > 0.25f to start running, SqrMagnitude > 0.08f to maintain running
-            bool moving = _lastSyncedRunning
-                ? (Masked.agent.velocity.sqrMagnitude > 0.08f && !Masked.agent.isStopped)
-                : (Masked.agent.velocity.sqrMagnitude > 0.25f && !Masked.agent.isStopped);
+            bool moving = Masked.agent != null && !Masked.agent.isStopped &&
+                (_lastSyncedRunning
+                    ? Masked.agent.velocity.sqrMagnitude > 0.08f
+                    : Masked.agent.velocity.sqrMagnitude > 0.25f);
 
             bool shouldRun = (isServer ? _isSprinting : _networkSyncedRunning) && moving && !_performingCrouch && !_isPickingUpScrap;
 
@@ -1016,7 +1293,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         }
         else
         {
-            bool moving = Masked.agent.velocity.sqrMagnitude > 0.20f && !Masked.agent.isStopped;
+            bool moving = Masked.agent != null && !Masked.agent.isStopped && Masked.agent.velocity.sqrMagnitude > 0.20f;
             bool shouldRun = (isServer ? _isAmbushBurst : _networkSyncedRunning) && moving;
 
             Masked.running = shouldRun;
@@ -1064,7 +1341,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
 
 
         // Smoothly align body and head facing with actual NavMesh velocity to eliminate awkward side-walking
-        if (Masked.agent.velocity.sqrMagnitude > 0.15f)
+        if (Masked.agent != null && Masked.agent.velocity.sqrMagnitude > 0.15f)
         {
             Vector3 moveDir = Masked.agent.velocity;
             moveDir.y = 0;
@@ -1093,11 +1370,16 @@ public class PhoneyDeceptiveAI : MonoBehaviour
     private void UpdateSeekingPlayer(PlayerControllerB? player)
     {
         // On spawn / re-entry: scan ALL living players and pick the best target to stalk ASAP
+        // Hive-mind de-confliction: prefer a player not already being stalked by another undercover mimic!
         var allPlayers = StartOfRound.Instance?.allPlayerScripts;
         if (allPlayers != null && Masked != null)
         {
+            PlayerControllerB? bestUnclaimedSameEnv = null;
+            float bestUnclaimedSameEnvDist = float.MaxValue;
             PlayerControllerB? bestSameEnv = null;
             float bestSameEnvDist = float.MaxValue;
+            PlayerControllerB? bestUnclaimedAny = null;
+            float bestUnclaimedAnyDist = float.MaxValue;
             PlayerControllerB? bestAny = null;
             float bestAnyDist = float.MaxValue;
 
@@ -1105,17 +1387,23 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             {
                 if (p == null || !p.isPlayerControlled || p.isPlayerDead) continue;
                 float d = Vector3.Distance(transform.position, p.transform.position);
+                bool claimedByOther = MimicHiveMind.Instance.IsPlayerStalkedByOtherMimic(this, p);
 
-                // Track absolute closest
+                // Track absolute closest (unclaimed first)
+                if (!claimedByOther && d < bestUnclaimedAnyDist) { bestUnclaimedAnyDist = d; bestUnclaimedAny = p; }
                 if (d < bestAnyDist) { bestAnyDist = d; bestAny = p; }
 
                 // Track closest in same environment (inside/outside)
                 bool sameEnv = p.isInsideFactory == !Masked.isOutside;
-                if (sameEnv && d < bestSameEnvDist) { bestSameEnvDist = d; bestSameEnv = p; }
+                if (sameEnv)
+                {
+                    if (!claimedByOther && d < bestUnclaimedSameEnvDist) { bestUnclaimedSameEnvDist = d; bestUnclaimedSameEnv = p; }
+                    if (d < bestSameEnvDist) { bestSameEnvDist = d; bestSameEnv = p; }
+                }
             }
 
-            // Prefer same-environment player; fall back to absolute closest
-            var chosen = bestSameEnv ?? bestAny;
+            // Prefer unclaimed same-environment player -> any same-environment player -> unclaimed any -> absolute closest
+            var chosen = bestUnclaimedSameEnv ?? bestSameEnv ?? bestUnclaimedAny ?? bestAny;
             if (chosen != null && chosen != TargetPlayer)
             {
                 TargetPlayer = chosen;
@@ -1123,7 +1411,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 PhoneyPlugin.Logger.LogInfo(
                     $"[DeceptiveAI] '{Masked.gameObject.name}' scanned all players on spawn. " +
                     $"Stalking '{chosen.playerUsername}' (dist: {Vector3.Distance(transform.position, chosen.transform.position):F1}m, " +
-                    $"sameEnv: {(bestSameEnv != null ? "yes" : "no — cross-environment fallback")}).");
+                    $"sameEnv: {(bestSameEnv != null ? "yes" : "no — cross-environment fallback")}, " +
+                    $"deconflicted: {(bestUnclaimedSameEnv != null || bestUnclaimedAny != null ? "yes" : "shared")}).");
             }
         }
 
@@ -1142,14 +1431,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 bool targetOnUpper = player.transform.position.y > (elevator.elevatorBottomPoint.position.y + 25f);
                 bool mimicOnUpper = IsOnMineshaftUpperFloor();
 
-                if (targetOnUpper != mimicOnUpper)
+                if (targetOnUpper != mimicOnUpper || (IsInsideElevatorCar(elevator) && !elevator.elevatorFinishedMoving))
                 {
-                    SafeUseElevator(targetOnUpper);
-                    return;
-                }
-                else if (Masked.IsInsideMineshaftElevator(transform.position) && !elevator.elevatorFinishedMoving)
-                {
-                    return;
+                    if (RideMineshaftElevator(targetOnUpper))
+                        return;
                 }
             }
         }
@@ -1157,6 +1442,13 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         // If player is in a different environment (e.g. inside while mimic is outside, or vice versa):
         if (Masked != null && player.isInsideFactory != !Masked.isOutside)
         {
+            // In Mineshaft: if mimic is at the bottom of the mine and wants to go outside, the exit door is on the upper floor!
+            if (IsMineshaftDungeon() && !Masked.isOutside && !IsOnMineshaftUpperFloor())
+            {
+                if (RideMineshaftElevator(wantToGoUp: true))
+                    return;
+            }
+
             var door = MaskedScrapManager.FindClosestDoor(transform.position, wantEntranceToBuilding: Masked.isOutside);
             if (door != null)
             {
@@ -1315,17 +1607,26 @@ public class PhoneyDeceptiveAI : MonoBehaviour
 
         if (_scrapManager == null) _scrapManager = GetComponent<MaskedScrapManager>();
 
-        // In Mineshaft: if on upper floor and player is down in the mine, or no loot on upper floor, take elevator down!
-        if (IsMineshaftDungeon() && !Masked!.isOutside && IsOnMineshaftUpperFloor())
+        // In Mineshaft: if on upper floor and player is down in the mine, or if currently riding a moving elevator, handle elevator!
+        if (IsMineshaftDungeon() && !Masked!.isOutside)
         {
             var elevator = GetMineshaftElevator();
             if (elevator != null && elevator.elevatorBottomPoint != null)
             {
-                bool playerIsDown = player != null && player.isInsideFactory && player.transform.position.y < (elevator.elevatorBottomPoint.position.y + 25f);
-                if (playerIsDown)
+                if (IsInsideElevatorCar(elevator) && !elevator.elevatorFinishedMoving)
                 {
-                    SafeUseElevator(goUp: false);
-                    return;
+                    if (RideMineshaftElevator(!IsOnMineshaftUpperFloor()))
+                        return;
+                }
+
+                if (IsOnMineshaftUpperFloor() && Time.time >= _minFloorStayUntil)
+                {
+                    bool playerIsDown = player != null && player.isInsideFactory && player.transform.position.y < (elevator.elevatorBottomPoint.position.y + 25f);
+                    if (playerIsDown)
+                    {
+                        if (RideMineshaftElevator(wantToGoUp: false))
+                            return;
+                    }
                 }
             }
         }
@@ -1342,20 +1643,17 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked!.gameObject.name}' spotted scrap '{scrap.itemProperties?.itemName ?? "Item"}' ({_scrapManager.CarriedCount + 1}/{PhoneyPlugin.MaxCarriedScrapCount.Value}) — pathing to pick it up!");
                 return;
             }
-            else if (IsMineshaftDungeon() && !Masked!.isOutside && IsOnMineshaftUpperFloor())
+            else if (IsMineshaftDungeon() && !Masked!.isOutside && IsOnMineshaftUpperFloor() && Time.time >= _minFloorStayUntil)
             {
-                // No scrap on upper floor! Take elevator down into the mines to search for scrap!
+                // No scrap on upper floor! Take elevator down into the mines to search for scrap (unless our companion player is still up here with us)!
                 var elevator = GetMineshaftElevator();
-                if (elevator != null)
+                if (elevator != null && elevator.elevatorBottomPoint != null)
                 {
-                    if (Masked.IsInsideMineshaftElevator(transform.position))
+                    bool playerOnUpper = player != null && player.isInsideFactory && player.transform.position.y > (elevator.elevatorBottomPoint.position.y + 25f);
+                    if (!playerOnUpper)
                     {
-                        if (!elevator.elevatorFinishedMoving) return;
-                    }
-                    else
-                    {
-                        SafeUseElevator(goUp: false);
-                        return;
+                        if (RideMineshaftElevator(wantToGoUp: false))
+                            return;
                     }
                 }
             }
@@ -1496,7 +1794,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         // Disruptive behavior: 25% chance while inspecting a room corner inside facility to drop/stash carried scrap
         if (!Masked.isOutside && _scrapManager != null && _scrapManager.HasHeldScrap && UnityEngine.Random.value < 0.25f && !_performingCrouch)
         {
-            Vector3 stashPos = transform.position + transform.forward * 0.8f;
+            Vector3 stashPos = MaskedScrapManager.GetSafeDropPosition(transform.position, transform.forward, 1.2f);
             _scrapManager.DropRealScrap(stashPos);
             StartFriendlyCrouch();
             PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' disruptively stashed carried scrap inside room corner at {stashPos}.");
@@ -1571,84 +1869,114 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         }
 
         // 1. If inside facility, walk to the interior exit door to take the scrap outside!
+        //    In Mineshaft: ONLY stage scrap inside the elevator when on the BOTTOM mine floor (!IsOnMineshaftUpperFloor()).
+        //    When on the UPPER floor, walk directly to the Main Entrance door (interiorDoor) just like a real player!
         if (!Masked.isOutside)
         {
-            if (IsMineshaftDungeon())
+            if (IsMineshaftDungeon() && !IsOnMineshaftUpperFloor())
             {
                 var elevator = GetMineshaftElevator();
                 if (elevator != null)
                 {
-                    // Ensure Masked.elevatorScript is always synced
                     if (Masked.elevatorScript == null) Masked.elevatorScript = elevator;
+                    MimicHiveMind.Instance.UpdateElevatorObservation(elevator);
 
-                    // Check if we are at the bottom of the mineshaft (in the mine)
-                    if (!IsOnMineshaftUpperFloor())
+                    // 1. Are we already inside the elevator car?
+                    bool isInsideElevator = IsInsideElevatorCar(elevator);
+
+                    if (isInsideElevator)
                     {
-                        Vector3 elevatorBottomPos = elevator.elevatorBottomPoint != null
-                            ? elevator.elevatorBottomPoint.position
-                            : elevator.transform.position;
+                        // Mimic is inside the elevator car! Drop held scrap right here on the elevator floor!
+                        Vector3 dropPos = elevator.elevatorInsidePoint != null
+                            ? elevator.elevatorInsidePoint.position
+                            : (transform.position + transform.forward * 0.4f);
 
-                        float distToElevator = Vector3.Distance(transform.position, elevatorBottomPos);
-                        UpdateStaminaAndSpeed(elevatorBottomPos);
+                        _scrapManager?.DropRealScrapInMineshaftElevator(dropPos, elevator);
+                        if (!_performingCrouch) StartFriendlyCrouch();
 
-                        int stagedCount = MaskedScrapManager.CountScrapNearElevatorBottom(elevatorBottomPos, 9.0f);
-                        int totalElevatorLoot = stagedCount + (_scrapManager != null && _scrapManager.HasHeldScrap ? 1 : 0);
+                        _minFloorStayUntil = Time.time + 15.0f;
+                        MimicHiveMind.Instance.ClearElevatorIntent(this);
 
-                        // Put loot in the elevator shaft, and until there's a decent amount of loot (2+), keep gathering!
-                        // Only stage if total gathered loot is < 2 AND we are holding scrap to stage!
-                        if (totalElevatorLoot < 2 && _scrapManager != null && _scrapManager.HasHeldScrap)
+                        PhoneyPlugin.Logger.LogInfo(
+                            $"[DeceptiveAI] '{Masked.gameObject.name}' dropped loot INSIDE the Mineshaft elevator car at bottom floor! Heading back into mine tunnels to search for more.");
+
+                        SetSubState(UndercoverSubState.SearchingRooms, "Dropped loot inside Mineshaft elevator");
+                        PickRoomNearPlayer(player);
+                        SetDestinationSafe(_currentRoomTarget);
+                        return;
+                    }
+
+                    // 2. We are outside the elevator car on the bottom floor. Let's head to it!
+                    bool elevatorAtBottomFloor = !MimicHiveMind.IsElevatorAtUpperFloor(elevator);
+
+                    if (elevatorAtBottomFloor && elevator.elevatorFinishedMoving && elevator.elevatorDoorOpen)
+                    {
+                        // Elevator is at bottom floor with doors open! Walk directly into the elevator car!
+                        Vector3 carTargetPos = elevator.elevatorInsidePoint != null
+                            ? elevator.elevatorInsidePoint.position
+                            : (elevator.elevatorPoint != null ? elevator.elevatorPoint.position : transform.position);
+
+                        if (Masked.agent != null && Masked.agent.isOnNavMesh)
                         {
-                            if (distToElevator <= 3.8f || (Masked.agent != null && Masked.agent.isOnNavMesh && !Masked.agent.pathPending && Masked.agent.remainingDistance <= 1.0f && distToElevator <= 6.0f))
-                            {
-                                Vector3 dropPos = transform.position + transform.forward * 0.8f;
-                                _scrapManager.DropRealScrap(dropPos, isElevatorStaged: true);
-                                if (!_performingCrouch) StartFriendlyCrouch();
+                            Masked.agent.stoppingDistance = 0f;
+                        }
+                        NavMeshUtil.SafeSetStopped(Masked.agent, false);
+                        UpdateStaminaAndSpeed(carTargetPos);
+                        SetDestinationSafe(carTargetPos);
 
-                                PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' staged loot at Mineshaft elevator bottom ({stagedCount + 1}/2 staged). Heading back into mine tunnels for more loot!");
-                                SetSubState(UndercoverSubState.SearchingRooms, $"Staged loot at elevator bottom ({stagedCount + 1}/2 staged)");
-                                PickRoomNearPlayer(player);
-                                SetDestinationSafe(_currentRoomTarget);
-                                return;
-                            }
-                            else
-                            {
-                                SetDestinationSafe(elevatorBottomPos);
-                                return;
-                            }
-                        }
-                        else
+                        float distToCar = Vector3.Distance(transform.position, carTargetPos);
+                        if (distToCar <= 1.65f)
                         {
-                            // Decent amount of loot reached (totalElevatorLoot >= 2)! Ride the elevator UP to the surface!
-                            if (Masked.IsInsideMineshaftElevator(transform.position))
-                            {
-                                // Inside elevator car! If elevator finished moving and we are at the top, step out!
-                                if (elevator.elevatorFinishedMoving && IsOnMineshaftUpperFloor())
-                                {
-                                    PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' arrived at upper floor via elevator! Proceeding to exit door.");
-                                    // Fall through to normal exit door hauling
-                                }
-                                else
-                                {
-                                    // While moving inside car, just ride along smoothly
-                                    if (!elevator.elevatorFinishedMoving) return;
-                                    SafeUseElevator(goUp: true);
-                                    return;
-                                }
-                            }
-                            else
-                            {
-                                SafeUseElevator(goUp: true);
-                                return;
-                            }
+                            // Inside car - drop loot!
+                            Vector3 dropPos = carTargetPos;
+                            _scrapManager?.DropRealScrapInMineshaftElevator(dropPos, elevator);
+                            if (!_performingCrouch) StartFriendlyCrouch();
+
+                            _minFloorStayUntil = Time.time + 15.0f;
+                            MimicHiveMind.Instance.ClearElevatorIntent(this);
+
+                            PhoneyPlugin.Logger.LogInfo(
+                                $"[DeceptiveAI] '{Masked.gameObject.name}' reached inside of Mineshaft elevator! Dropped loot inside. Heading back to search for more.");
+
+                            SetSubState(UndercoverSubState.SearchingRooms, "Dropped loot inside Mineshaft elevator");
+                            PickRoomNearPlayer(player);
+                            SetDestinationSafe(_currentRoomTarget);
+                            return;
                         }
+
+                        return;
                     }
                     else
                     {
-                        // On upper floor of mineshaft: if currently inside elevator car, wait until finished moving
-                        if (Masked.IsInsideMineshaftElevator(transform.position) && !elevator.elevatorFinishedMoving)
+                        // Elevator is on the upper floor or still moving!
+                        // Walk to the bottom floor call station / waiting point.
+                        Vector3 waitingPos = elevator.elevatorBottomPoint != null
+                            ? elevator.elevatorBottomPoint.position
+                            : elevator.transform.position;
+
+                        UpdateStaminaAndSpeed(waitingPos);
+                        SetDestinationSafe(waitingPos);
+
+                        float distToWaitPoint = Vector3.Distance(transform.position, waitingPos);
+                        bool atWaitStation = distToWaitPoint <= 4.2f || (Masked.agent != null && Masked.agent.isOnNavMesh && !Masked.agent.pathPending && Masked.agent.remainingDistance <= 1.6f);
+                        if (atWaitStation)
                         {
-                            return;
+                            MimicHiveMind.Instance.ReportElevatorIntent(this, wantToGoUp: true, isOnUpperFloor: false, isInsideCar: false);
+
+                            if (!elevatorAtBottomFloor && elevator.elevatorFinishedMoving && !elevator.elevatorCalled && Time.time >= _elevatorCooldownTime)
+                            {
+                                if (!MimicHiveMind.Instance.ShouldYieldElevatorCall(this, elevator, wantToGoUp: true, selfOnUpperFloor: false))
+                                {
+                                    PhoneyPlugin.Logger.LogInfo(
+                                        $"[Elevator] '{Masked.gameObject.name}' calling elevator DOWN to bottom floor to stage scrap inside.");
+                                    elevator.CallElevatorOnServer(true);
+                                    MimicHiveMind.Instance.NotifyElevatorCalled(this, wantToGoUp: true);
+                                    _elevatorCooldownTime = Time.time + 16.0f;
+                                }
+                            }
                         }
+
+                        return;
                     }
                 }
             }
@@ -1663,17 +1991,15 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             if (arrivedAtDoor)
             {
                 // Real player behavior: stash and pile loot inside the facility directly beside the main entrance door!
-                // Never exit the facility to drop scrap.
-                Vector3 dropPos = transform.position + transform.forward * 0.6f;
+                Vector3 fwd = transform.forward;
                 if (interiorDoor != null)
                 {
                     Transform t = interiorDoor.entrancePoint ?? interiorDoor.transform;
-                    Vector3 fwd = t.forward;
-                    fwd.y = 0;
-                    if (fwd != Vector3.zero) fwd.Normalize();
-                    else fwd = transform.forward;
-                    dropPos = doorNavPos + fwd * 1.0f;
+                    Vector3 doorFwd = t.forward;
+                    doorFwd.y = 0;
+                    if (doorFwd != Vector3.zero) fwd = doorFwd.normalized;
                 }
+                Vector3 dropPos = MaskedScrapManager.GetSafeDropPosition(doorNavPos, fwd, 1.2f);
 
                 _scrapManager?.DropRealScrap(dropPos);
                 if (!_performingCrouch) StartFriendlyCrouch();
@@ -1824,10 +2150,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 }
                 PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked?.gameObject.name}' returned through door into facility! Roaming near '{(TargetPlayer != null ? TargetPlayer.playerUsername : "interior")}': {_currentRoomTarget}");
 
-                // In Mineshaft, if returning inside and we are on the upper entrance floor, ride elevator down into mine!
+                // In Mineshaft, give a brief pause in the upper foyer before riding the elevator down via SearchingRooms/SeekingPlayer
                 if (IsMineshaftDungeon() && IsOnMineshaftUpperFloor())
                 {
-                    SafeUseElevator(goUp: false);
+                    _minFloorStayUntil = Time.time + 5.0f;
                 }
             }));
         }
@@ -2009,6 +2335,16 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         _stamina = 1.0f;
         _sprintBreatherUntil = Time.time + 1.2f; // 1.2s of clean walking before sprint can engage
 
+        if (CurrentPhase == MimicPhase.AmbushStrike)
+        {
+            float graceDur = PhoneyPlugin.PursuitDoorGraceDuration != null ? PhoneyPlugin.PursuitDoorGraceDuration.Value : 1.8f;
+            _doorEmergenceGraceUntil = Time.time + graceDur;
+            _ambushStamina = 1.0f;
+            _isAmbushBurst = false;
+            PhoneyPlugin.Logger.LogInfo(
+                $"[Pursuit] '{Masked?.gameObject.name}' emerged through door in pursuit! Attack grace active for {graceDur:F1}s.");
+        }
+
         _hasNavDestination = false;
         _currentNavDestination = safeExitPos;
 
@@ -2039,7 +2375,6 @@ public class PhoneyDeceptiveAI : MonoBehaviour
     private IEnumerator DoorTransitionRoutine(EntranceTeleport door, bool toOutside, Action onComplete)
     {
         if (Masked == null) yield break;
-        _isUsingDoor = true;
 
         Vector3 doorNavPos = MaskedScrapManager.GetDoorNavPosition(door);
         Vector3 doorInteractPos = MaskedScrapManager.GetDoorInteractPosition(door);
@@ -2080,6 +2415,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             }
         }
 
+        _isUsingDoor = true;
         if (Masked.agent != null)
         {
             NavMeshUtil.SafeSetStopped(Masked.agent, true);
@@ -2087,8 +2423,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             NavMeshUtil.SafeSetSpeed(Masked.agent, 0f);
         }
 
-        // Instant door opening interaction (no 1-2s stare delay!):
-        // Start opening entrance door immediately
+        // Door opening interaction:
+        // In pursuit, the mimic takes realistic human-like door interaction time (~2.6s),
+        // allowing fleeing players a fair head start to escape!
+        // In friendly mode, opening starts immediately with minimal delay (0.05s) for smooth looting.
         try
         {
             door.StartOpeningEntrance();
@@ -2098,8 +2436,17 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             PhoneyPlugin.Logger.LogDebug($"[Door] StartOpeningEntrance caught: {ex.Message}");
         }
 
-        // Very brief 0.05s pause for animation/audio trigger to initiate
-        yield return new WaitForSeconds(0.05f);
+        float doorOpenDelay = isAggressive
+            ? (PhoneyPlugin.PursuitDoorDelay != null ? PhoneyPlugin.PursuitDoorDelay.Value : 2.6f)
+            : 0.05f;
+
+        if (isAggressive)
+        {
+            PhoneyPlugin.Logger.LogInfo(
+                $"[Door] '{Masked.gameObject.name}' opening door in pursuit... Waiting {doorOpenDelay:F1}s transition delay (player head start).");
+        }
+
+        yield return new WaitForSeconds(doorOpenDelay);
 
         if (Masked == null || Masked.isEnemyDead)
         {
@@ -2291,111 +2638,33 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 }
 
                 // ── Two-Handed Restriction ────────────────────────────────────────
-                // Real players CANNOT climb or go down ladders while holding a two-handed item!
-                if (hasTwoHanded)
+                // Real players CANNOT climb or go down ladders while holding a REAL two-handed scrap item!
+                // (Visual tools like shovels/flashlights are simply pocketed during the climb so the mimic never gets stuck in an abort loop.)
+                bool hasRealTwoHanded = isHoldingTwoHanded || isCarryingTwoHanded;
+                if (hasRealTwoHanded)
                 {
                     PhoneyPlugin.Logger.LogInfo(
-                        $"[Ladder] '{Masked.gameObject.name}' reached ladder with two-handed item '{_scrapManager?.HeldScrap?.itemProperties?.itemName ?? (isHoldingVisualTwoHanded ? "VisualWeapon" : "Item")}' (DeltaY={deltaY:F2}m). Enforcing realistic player mechanics.");
+                        $"[Ladder] '{Masked.gameObject.name}' reached ladder with real two-handed scrap '{_scrapManager?.HeldScrap?.itemProperties?.itemName ?? "Item"}' (DeltaY={deltaY:F2}m). Dropping two-handed item before climbing.");
 
-                    if (deltaY < -1.0f)
+                    droppedLadderScrap = _scrapManager?.HeldScrap;
+                    if (_scrapManager != null && _scrapManager.HasHeldScrap)
                     {
-                        // Real player behavior: players strictly CANNOT descend ladders with two-handed items!
+                        float turnTime = 0.18f;
+                        float elapsedTurn = 0f;
+                        Quaternion startRot = transform.rotation;
+                        Quaternion dropRot = Quaternion.LookRotation(ladderFaceDir);
+                        while (elapsedTurn < turnTime)
+                        {
+                            if (Masked == null || Masked.isEnemyDead) yield break;
+                            elapsedTurn += Time.deltaTime;
+                            transform.rotation = Quaternion.Slerp(startRot, dropRot, elapsedTurn / turnTime);
+                            yield return null;
+                        }
+
+                        _scrapManager.DropRealScrap(startPos, isElevatorStaged: false, isLadderStaged: true);
                         PhoneyPlugin.Logger.LogInfo(
-                            $"[Ladder] '{Masked.gameObject.name}' refuses downward ladder traversal while holding two-handed item (DeltaY={deltaY:F2}m). Aborting descent to match authentic player rules.");
-
-                        // If holding real scrap, drop it on the floor at the upper landing approach
-                        if (_scrapManager != null && _scrapManager.HasHeldScrap)
-                        {
-                            _scrapManager.DropRealScrap(startPos, isElevatorStaged: false, isLadderStaged: true);
-                            PhoneyPlugin.Logger.LogInfo(
-                                $"[Ladder] '{Masked.gameObject.name}' dropped two-handed scrap at ladder landing {startPos}.");
-                        }
-
-                        // Align facing away from ladder rungs
-                        Vector3 retreatDir = -ladderFaceDir;
-                        retreatDir.y = 0;
-                        if (retreatDir.sqrMagnitude > 0.01f) retreatDir.Normalize();
-                        else retreatDir = -transform.forward;
-
-                        Vector3 safePos = startPos + retreatDir * 1.2f;
-                        if (NavMesh.SamplePosition(safePos, out var navHit, 2.0f, NavMesh.AllAreas))
-                        {
-                            safePos = navHit.position;
-                        }
-
-                        transform.rotation = Quaternion.LookRotation(retreatDir);
-                        transform.position = safePos;
-                        Masked.serverPosition = safePos;
-
-                        if (Masked.agent != null)
-                        {
-                            Masked.agent.updatePosition = true;
-                            Masked.agent.updateRotation = true;
-                            NavMeshUtil.SafeWarp(Masked.agent, safePos);
-                            Masked.agent.ResetPath();
-                        }
-
-                        PickAlternativeUpperFloorTarget();
-                        yield break;
-                    }
-                    else
-                    {
-                        // deltaY > 0: Ascending ladder.
-                        // Visual two-handed weapons cannot be dropped, so abort climb up as well!
-                        if (isHoldingVisualTwoHanded)
-                        {
-                            PhoneyPlugin.Logger.LogInfo(
-                                $"[Ladder] '{Masked.gameObject.name}' holding visual two-handed item, cannot ascend ladder (DeltaY={deltaY:F2}m). Aborting climb.");
-
-                            Vector3 retreatDir = -ladderFaceDir;
-                            retreatDir.y = 0;
-                            if (retreatDir.sqrMagnitude > 0.01f) retreatDir.Normalize();
-                            else retreatDir = -transform.forward;
-
-                            Vector3 safePos = startPos + retreatDir * 1.2f;
-                            if (NavMesh.SamplePosition(safePos, out var navHit, 2.0f, NavMesh.AllAreas))
-                            {
-                                safePos = navHit.position;
-                            }
-
-                            transform.rotation = Quaternion.LookRotation(retreatDir);
-                            transform.position = safePos;
-                            Masked.serverPosition = safePos;
-
-                            if (Masked.agent != null)
-                            {
-                                Masked.agent.updatePosition = true;
-                                Masked.agent.updateRotation = true;
-                                NavMeshUtil.SafeWarp(Masked.agent, safePos);
-                                Masked.agent.ResetPath();
-                            }
-
-                            PickAlternativeUpperFloorTarget();
-                            yield break;
-                        }
-
-                        // Real scrap ascending: drop at bottom of ladder approach before climbing up
-                        droppedLadderScrap = _scrapManager?.HeldScrap;
-                        if (droppedLadderScrap != null)
-                        {
-                            float turnTime = 0.2f;
-                            float elapsedTurn = 0f;
-                            Quaternion startRot = transform.rotation;
-                            Quaternion dropRot = Quaternion.LookRotation(ladderFaceDir);
-                            while (elapsedTurn < turnTime)
-                            {
-                                if (Masked == null || Masked.isEnemyDead) yield break;
-                                elapsedTurn += Time.deltaTime;
-                                transform.rotation = Quaternion.Slerp(startRot, dropRot, elapsedTurn / turnTime);
-                                yield return null;
-                            }
-
-                            Vector3 dropPos = startPos;
-                            _scrapManager?.DropRealScrap(dropPos, isElevatorStaged: false, isLadderStaged: true);
-                            PhoneyPlugin.Logger.LogInfo(
-                                $"[Ladder] '{Masked.gameObject.name}' dropped two-handed item at ladder approach {dropPos} before ascending ladder!");
-                            yield return new WaitForSeconds(0.35f);
-                        }
+                            $"[Ladder] '{Masked.gameObject.name}' dropped two-handed scrap at ladder approach {startPos} before traversing ladder (DeltaY={deltaY:F2}m)!");
+                        yield return new WaitForSeconds(0.28f);
                     }
                 }
                 else if (heldOneHanded != null)
@@ -2413,8 +2682,8 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 bool isAggressive = CurrentPhase == MimicPhase.AmbushStrike;
                 float totalWeight = _scrapManager != null ? _scrapManager.TotalCarryWeight : 1.0f;
                 float extraWeight = Mathf.Max(0f, totalWeight - 1.0f);
-                float weightFactor = Mathf.Clamp(1.0f / (1.0f + extraWeight * 0.40f), 0.50f, 1.0f);
-                float baseClimb = isAggressive ? 3.8f : 5.6f;
+                float weightFactor = Mathf.Clamp(1.0f / totalWeight, 0.10f, 1.0f);
+                float baseClimb = isAggressive ? 3.8f : 4.0f;
                 float climbSpeed = baseClimb * weightFactor;
                 float climbDuration = Mathf.Max(0.20f, absDeltaY / climbSpeed);
 
@@ -2770,14 +3039,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 bool targetOnUpper = TargetPlayer.transform.position.y > (elevator.elevatorBottomPoint.position.y + 25f);
                 bool mimicOnUpper = IsOnMineshaftUpperFloor();
 
-                if (targetOnUpper != mimicOnUpper)
+                if (targetOnUpper != mimicOnUpper || (IsInsideElevatorCar(elevator) && !elevator.elevatorFinishedMoving))
                 {
-                    SafeUseElevator(targetOnUpper);
-                    return;
-                }
-                else if (Masked.IsInsideMineshaftElevator(transform.position) && !elevator.elevatorFinishedMoving)
-                {
-                    return;
+                    if (RideMineshaftElevator(targetOnUpper))
+                        return;
                 }
             }
         }
@@ -2788,6 +3053,14 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         if (differentSide)
         {
             if (_isUsingDoor) return;
+
+            // In Mineshaft: if mimic is at the bottom of the mine and target player fled outside,
+            // the exit door is on the upper floor — ride the elevator up first!
+            if (IsMineshaftDungeon() && !Masked.isOutside && !IsOnMineshaftUpperFloor())
+            {
+                if (RideMineshaftElevator(wantToGoUp: true))
+                    return;
+            }
 
             bool mimicIsInside = !Masked.isOutside;
             var chaseDoor = MaskedScrapManager.FindClosestDoor(transform.position, wantEntranceToBuilding: !mimicIsInside);
@@ -2947,70 +3220,12 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             Masked.agent.stoppingDistance = 0f;
         }
 
-        // Phase 2: Reaction window jog with hands outstretched (~0.5s jog after 1.1s transform = elapsed < 1.6f)
-        // Mimic lunges forward with hands outstretched at jog speed, giving the player time to turn and sprint!
-        if (elapsed < 1.6f)
+        // Always maintain hands outstretched in pursuit
+        if (!Masked.handsOut)
         {
-            NavMeshUtil.SafeSetSpeed(Masked.agent, AmbushJogSpeed);
-            if (!Masked.handsOut)
-            {
-                Masked.handsOut = true;
-                if (Masked.creatureAnimator != null) Masked.creatureAnimator.SetBool("HandsOut", true);
-                if (isServer) Masked.SetHandsOutClientRpc(true);
-            }
-            if (isServer && Masked.running)
-            {
-                Masked.running = false;
-                Masked.SetRunningClientRpc(false);
-            }
-            _ambushStamina = 1.0f;
-            _isAmbushBurst = false;
-        }
-        else
-        {
-            // Phase 3: Relentless pursuit with burst sprinting & stamina pacing
-            // Sprints in bursts, draining stamina, then falling back to recovery jog
-            if (!_isAmbushBurst)
-            {
-                // Enter sprint burst once stamina recovers to at least 45%
-                if (_ambushStamina >= 0.45f)
-                {
-                    _isAmbushBurst = true;
-                    if (isServer) { Masked.running = true; Masked.SetRunningClientRpc(true); }
-                    PhoneyPlugin.Logger.LogInfo($"[Pursuit] '{Masked.gameObject.name}' entered burst sprint! Speed: {AmbushSprintSpeed:F2} m/s (stamina: {_ambushStamina:P0}).");
-                }
-            }
-            else
-            {
-                // Drop to recovery jog when stamina runs out
-                if (_ambushStamina <= 0.08f)
-                {
-                    _isAmbushBurst = false;
-                    if (isServer) { Masked.running = false; Masked.SetRunningClientRpc(false); }
-                    PhoneyPlugin.Logger.LogInfo($"[Pursuit] '{Masked.gameObject.name}' sprint stamina depleted ({_ambushStamina:P0}), dropping to recovery jog. Speed: {AmbushJogSpeed:F2} m/s.");
-                }
-            }
-
-            if (_isAmbushBurst)
-            {
-                // Sprint burst: drains stamina over ~4.5 seconds
-                _ambushStamina = Mathf.Clamp01(_ambushStamina - Time.deltaTime * 0.22f);
-                NavMeshUtil.SafeSetSpeed(Masked.agent, AmbushSprintSpeed);
-            }
-            else
-            {
-                // Recovery jog: catches breath over ~2.4 seconds
-                _ambushStamina = Mathf.Clamp01(_ambushStamina + Time.deltaTime * 0.38f);
-                NavMeshUtil.SafeSetSpeed(Masked.agent, AmbushJogSpeed);
-            }
-
-            // Always maintain hands outstretched in pursuit
-            if (!Masked.handsOut)
-            {
-                Masked.handsOut = true;
-                if (Masked.creatureAnimator != null) Masked.creatureAnimator.SetBool("HandsOut", true);
-                if (isServer) Masked.SetHandsOutClientRpc(true);
-            }
+            Masked.handsOut = true;
+            if (Masked.creatureAnimator != null) Masked.creatureAnimator.SetBool("HandsOut", true);
+            if (isServer) Masked.SetHandsOutClientRpc(true);
         }
 
         // Body facing direction: smoothly face movement velocity to prevent looking sideways/backwards
@@ -3051,7 +3266,20 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         }
         else
         {
-            if (_hadLOSLastFrame)
+            // Hive-mind telepathic relay: if another mimic currently has fresh eyes on our target (< 3.0s old),
+            // relay their live coordinates and extend pursuit!
+            if (MimicHiveMind.Instance.TryGetFreshSighting(TargetPlayer, this, 3.0f, out Vector3 sharedPos, out var spotter))
+            {
+                _lastSeenPlayerTime = Time.time;
+                SetDestinationSafe(sharedPos);
+                if (Time.time >= _lastLOSLogTime + 3.0f)
+                {
+                    _lastLOSLogTime = Time.time;
+                    PhoneyPlugin.Logger.LogInfo(
+                        $"[HiveMind] '{Masked.gameObject.name}' receiving live target sighting of '{TargetPlayer.playerUsername}' from ally mimic '{spotter?.Masked?.gameObject.name}' at {sharedPos}!");
+                }
+            }
+            else if (_hadLOSLastFrame)
             {
                 PhoneyPlugin.Logger.LogInfo(
                     $"[Pursuit] '{Masked.gameObject.name}' LOST line of sight to '{TargetPlayer.playerUsername}'! (Distance: {dist:F1}m, break timeout: {timeout:F1}s, max range: {maxRange:F1}m). Searching last known trajectory.");
@@ -3287,7 +3515,7 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         float minDist = isInside ? 6.0f : 8.0f;
         float maxDist = isInside ? 20.0f : 28.0f;
 
-        // Discard candidate nodes that are too close to recent targets to prevent repetitive jitter/pacing
+        // Discard candidate nodes that are too close to recent targets or already claimed by another mimic
         var candidates = new List<Vector3>(16);
         for (int i = 0; i < nodes.Length; i++)
         {
@@ -3296,6 +3524,10 @@ public class PhoneyDeceptiveAI : MonoBehaviour
             Vector3 pos = n.transform.position;
             float d = Vector3.Distance(pos, center);
             if (d < minDist || d > maxDist) continue;
+
+            // Hive-mind room de-confliction: avoid picking the exact same room node as another mimic
+            if (MimicHiveMind.Instance.IsRoomTargetClaimedByOther(this, pos, 8.0f))
+                continue;
 
             bool tooClose = false;
             foreach (var recent in _recentRoomTargets)
@@ -3609,30 +3841,56 @@ public class PhoneyDeceptiveAI : MonoBehaviour
     {
         closestDistance = float.MaxValue;
         PlayerControllerB? closest = null;
+        float unclaimedDist = float.MaxValue;
+        PlayerControllerB? closestUnclaimed = null;
+
         var players = StartOfRound.Instance?.allPlayerScripts;
         if (players == null || Masked == null) return null;
 
-        // Pass 1: Try finding closest player in the same environment first
+        bool deconflictStalking = CurrentPhase != MimicPhase.AmbushStrike;
+
+        // Pass 1: Try finding closest player in the same environment first (preferring one not already stalked by another mimic)
         foreach (var p in players)
         {
             if (!IsPlayerValidTarget(p, requireSameEnvironment: true)) continue;
 
             float d = Vector3.Distance(transform.position, p.transform.position);
             if (d < closestDistance) { closestDistance = d; closest = p; }
+            if (deconflictStalking && !MimicHiveMind.Instance.IsPlayerStalkedByOtherMimic(this, p) && d < unclaimedDist)
+            {
+                unclaimedDist = d;
+                closestUnclaimed = p;
+            }
         }
 
+        if (closestUnclaimed != null)
+        {
+            closestDistance = unclaimedDist;
+            return closestUnclaimed;
+        }
         if (closest != null || requireSameEnvironment) return closest;
 
         // Pass 2: If no living players in same environment, find closest living player anywhere on moon
         closestDistance = float.MaxValue;
+        unclaimedDist = float.MaxValue;
         foreach (var p in players)
         {
             if (!IsPlayerValidTarget(p, requireSameEnvironment: false)) continue;
 
             float d = Vector3.Distance(transform.position, p.transform.position);
             if (d < closestDistance) { closestDistance = d; closest = p; }
+            if (deconflictStalking && !MimicHiveMind.Instance.IsPlayerStalkedByOtherMimic(this, p) && d < unclaimedDist)
+            {
+                unclaimedDist = d;
+                closestUnclaimed = p;
+            }
         }
 
+        if (closestUnclaimed != null)
+        {
+            closestDistance = unclaimedDist;
+            return closestUnclaimed;
+        }
         return closest;
     }
 
@@ -3698,10 +3956,16 @@ public class PhoneyDeceptiveAI : MonoBehaviour
         if (candidates.Count == 0) return;
 
         ulong currentId = _voiceEmitter != null ? _voiceEmitter.ImpersonatedSteamId : 0;
+        var takenByOthers = MimicHiveMind.Instance.GetCurrentlyImpersonatedSteamIds(this);
+
+        // Prefer players not currently impersonated by another mimic AND different from our previous disguise
+        var untakenDifferent = candidates.Where(p => p.playerSteamId != currentId && !takenByOthers.Contains(p.playerSteamId)).ToList();
+        var untakenAny = candidates.Where(p => !takenByOthers.Contains(p.playerSteamId)).ToList();
         var differentPlayers = candidates.Where(p => p.playerSteamId != currentId).ToList();
 
-        // Prefer players with voice clips in the vault (even dead teammates)
-        var pool = differentPlayers.Count > 0 ? differentPlayers : candidates;
+        var pool = untakenDifferent.Count > 0
+            ? untakenDifferent
+            : (untakenAny.Count > 0 ? untakenAny : (differentPlayers.Count > 0 ? differentPlayers : candidates));
         var withClips = pool.Where(p => ClipVault.Instance.GetClipCountForPlayer(p.playerSteamId) > 0).ToList();
 
         PlayerControllerB chosenPlayer = withClips.Count > 0
@@ -3730,6 +3994,9 @@ public class PhoneyDeceptiveAI : MonoBehaviour
 
         // 6. Refresh equipment to mirror the newly mimicked player (or dead teammate)
         MaskedHeldItemManager.RefreshPlayerEquipment(Masked, chosenPlayer);
+
+        // 7. Sync new disguise to all clients
+        Phoney.Network.PhoneyNetworkManager.Instance.BroadcastImpersonation(Masked, chosenPlayer.playerSteamId);
     }
 
     public void StartFriendlyCrouch()
@@ -3873,14 +4140,36 @@ public class PhoneyDeceptiveAI : MonoBehaviour
 
                 if (UnityEngine.Random.value < haulChance)
                 {
-                    var interiorDoor = MaskedScrapManager.FindDoor(wantEntranceToBuilding: false);
-                    _scrapDropTarget = interiorDoor != null 
-                        ? MaskedScrapManager.GetDoorNavPosition(interiorDoor) 
-                        : _scrapManager!.GetEntranceDropPosition();
+                    if (IsMineshaftDungeon() && !IsOnMineshaftUpperFloor())
+                    {
+                        var elev = GetMineshaftElevator();
+                        if (elev != null)
+                        {
+                            _scrapDropTarget = elev.elevatorBottomPoint != null ? elev.elevatorBottomPoint.position : elev.transform.position;
+                        }
+                        else
+                        {
+                            var interiorDoor = MaskedScrapManager.FindDoor(wantEntranceToBuilding: false);
+                            _scrapDropTarget = interiorDoor != null 
+                                ? MaskedScrapManager.GetDoorNavPosition(interiorDoor) 
+                                : _scrapManager!.GetEntranceDropPosition();
+                        }
 
-                    SetSubState(UndercoverSubState.HaulingScrapToEntrance, $"Picked up scrap inside (full={inventoryFull}, twoHanded={twoHanded}), hauling to exit door to take outside");
-                    SetDestinationSafe(_scrapDropTarget);
-                    PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' hauling scrap outside! (invFull={inventoryFull}, twoHanded={twoHanded}, rollChance={haulChance:P0})");
+                        SetSubState(UndercoverSubState.HaulingScrapToEntrance, $"Picked up scrap in bottom Mineshaft (full={inventoryFull}, twoHanded={twoHanded}), hauling to elevator");
+                        SetDestinationSafe(_scrapDropTarget);
+                        PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' hauling scrap to Mineshaft elevator! (invFull={inventoryFull}, twoHanded={twoHanded}, rollChance={haulChance:P0})");
+                    }
+                    else
+                    {
+                        var interiorDoor = MaskedScrapManager.FindDoor(wantEntranceToBuilding: false);
+                        _scrapDropTarget = interiorDoor != null 
+                            ? MaskedScrapManager.GetDoorNavPosition(interiorDoor) 
+                            : _scrapManager!.GetEntranceDropPosition();
+
+                        SetSubState(UndercoverSubState.HaulingScrapToEntrance, $"Picked up scrap inside (full={inventoryFull}, twoHanded={twoHanded}), hauling to exit door");
+                        SetDestinationSafe(_scrapDropTarget);
+                        PhoneyPlugin.Logger.LogInfo($"[DeceptiveAI] '{Masked.gameObject.name}' hauling scrap to entrance door! (invFull={inventoryFull}, twoHanded={twoHanded}, rollChance={haulChance:P0})");
+                    }
                 }
                 else
                 {
@@ -3911,8 +4200,77 @@ public class PhoneyDeceptiveAI : MonoBehaviour
                 if (r != null) r.enabled = on;
     }
 
+    // ─── Multi-Mimic Hive-Mind Cooperation ────────────────────────────────────
+
+    /// <summary>
+    /// Broadcasts any living crewmates currently in direct line-of-sight to the MimicHiveMind
+    /// so partner mimics can track player positions and coordinate pursuits.
+    /// </summary>
+    private void ShareVisiblePlayerSightings()
+    {
+        if (Masked == null || Masked.isEnemyDead) return;
+        var allPlayers = StartOfRound.Instance?.allPlayerScripts;
+        if (allPlayers == null) return;
+
+        bool mimicOnUpper = IsMineshaftDungeon() && !Masked.isOutside && IsOnMineshaftUpperFloor();
+        foreach (var p in allPlayers)
+        {
+            if (p == null || !p.isPlayerControlled || p.isPlayerDead) continue;
+            if (!IsSameEnvironment(p)) continue;
+
+            float d = Vector3.Distance(transform.position, p.transform.position);
+            if (d <= 28.0f && HasLineOfSight(p))
+            {
+                bool playerOnUpper = IsMineshaftDungeon() && p.isInsideFactory ? mimicOnUpper : false;
+                var elev = GetMineshaftElevator();
+                if (IsMineshaftDungeon() && p.isInsideFactory && elev != null && elev.elevatorBottomPoint != null)
+                {
+                    playerOnUpper = p.transform.position.y > (elev.elevatorBottomPoint.position.y + 25f);
+                }
+                MimicHiveMind.Instance.ReportPlayerSighting(this, p, playerOnUpper);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Invoked by MimicHiveMind when another mimic on the map initiates an AmbushStrike or is exposed.
+    /// Nearby mimics launch a coordinated pincer ambush; distant mimics heighten their paranoia hostility.
+    /// </summary>
+    public void OnAllyMimicLaunchedAmbush(PhoneyDeceptiveAI initiator, PlayerControllerB? primaryTarget, string reason)
+    {
+        if (Masked == null || Masked.isEnemyDead) return;
+        if (CurrentPhase == MimicPhase.AmbushStrike) return;
+
+        bool sameEnvAsInitiator = initiator.Masked != null && initiator.Masked.isOutside == Masked.isOutside;
+        float distToInitiator = Vector3.Distance(transform.position, initiator.transform.position);
+        float distToTarget = primaryTarget != null ? Vector3.Distance(transform.position, primaryTarget.transform.position) : float.MaxValue;
+
+        if (sameEnvAsInitiator && (distToInitiator <= 24.0f || distToTarget <= 24.0f))
+        {
+            var localTarget = GetClosestLivingPlayer(out float localDist, requireSameEnvironment: true) ?? primaryTarget;
+            if (localTarget != null && (_isHostilePrimed || localDist <= 18.0f))
+            {
+                PhoneyPlugin.Logger.LogInfo(
+                    $"[HiveMind] '{Masked.gameObject.name}' joining COORDINATED PINCER AMBUSH with '{initiator.Masked?.gameObject.name}' against '{localTarget.playerUsername}' (dist={localDist:F1}m, trigger='{reason}')!");
+                TriggerInstantAmbush(localTarget);
+                return;
+            }
+        }
+
+        // Distant ally mimic: escalate paranoia hostility and pull next paranoia check closer
+        float oldChance = _hostilityChance;
+        _hostilityChance = Mathf.Clamp01(_hostilityChance + 0.20f);
+        if (_nextParanoiaCheckTime > Time.time + 10.0f)
+        {
+            _nextParanoiaCheckTime = Time.time + UnityEngine.Random.Range(6.0f, 12.0f);
+        }
+        PhoneyPlugin.Logger.LogInfo(
+            $"[HiveMind] '{Masked.gameObject.name}' sensed ally '{initiator.Masked?.gameObject.name}' attack ({reason}). Hostility paranoia escalated {oldChance:P0} -> {_hostilityChance:P0}!");
+    }
+
     private void OnDestroy()
     {
+        MimicHiveMind.Instance.Unregister(this);
         try
         {
             if (Masked?.agent != null && Masked.agent.isOnOffMeshLink)

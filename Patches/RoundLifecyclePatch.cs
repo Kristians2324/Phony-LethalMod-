@@ -25,11 +25,13 @@ public class RoundLifecyclePatch
     {
         PhoneyPlugin.Logger.LogInfo("[Lifecycle] ShipHasLeft fired — clearing voice emitters and scrap registry.");
         AudioCaptureManager.Instance.Clear();
+        PhoneyNetworkManager.Instance.ClearPendingTransfers();
         ClipVault.Instance.PruneForNewExpedition();
         Phoney.AI.MaskedScrapManager.GloballyProcessedScrapIds.Clear();
         Phoney.AI.MaskedScrapManager.TaintedScrapIds.Clear();
         Phoney.AI.MaskedScrapManager.ClearCachedTeleports();
         Phoney.AI.MaskedHeldItemManager.LastKnownPlayerEquipment.Clear();
+        Phoney.AI.MimicHiveMind.Instance.Clear();
     }
 
 
@@ -42,6 +44,7 @@ public class RoundLifecyclePatch
         Phoney.AI.MaskedScrapManager.GloballyProcessedScrapIds.Clear();
         Phoney.AI.MaskedScrapManager.TaintedScrapIds.Clear();
         Phoney.AI.MaskedScrapManager.ClearCachedTeleports();
+        Phoney.AI.MimicHiveMind.Instance.Clear();
         PhoneyPlugin.Logger.LogInfo($"[Lifecycle] Vault holds {ClipVault.Instance.TotalClipCount} clips.");
         PhoneyPlugin.Logger.LogInfo($"[Lifecycle] inShipPhase = {StartOfRound.Instance?.inShipPhase}");
         PhoneyPlugin.Logger.LogInfo($"[Lifecycle] currentLevel = {StartOfRound.Instance?.currentLevel?.PlanetName ?? "NULL"}");
@@ -74,6 +77,8 @@ public class GameNetworkManagerPatch
     private static void DisconnectPostfix()
     {
         PhoneyPlugin.Logger.LogInfo("[Lifecycle] GameNetworkManager.Disconnect() fired — session ending.");
+        PhoneyNetworkManager.Instance.ResetOnDisconnect();
         ClipVault.Instance.Clear();
+        Phoney.AI.MimicHiveMind.Instance.Clear();
     }
 }

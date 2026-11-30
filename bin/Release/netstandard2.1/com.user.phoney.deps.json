@@ -7,7 +7,7 @@
   "targets": {
     ".NETStandard,Version=v2.1": {},
     ".NETStandard,Version=v2.1/": {
-      "com.user.phoney/1.0.0": {
+      "com.user.phoney/1.0.2": {
         "dependencies": {
           "BepInEx.Analyzers": "1.0.8",
           "BepInEx.AssemblyPublicizer.MSBuild": "0.4.1",
@@ -410,7 +410,7 @@
     }
   },
   "libraries": {
-    "com.user.phoney/1.0.0": {
+    "com.user.phoney/1.0.2": {
       "type": "project",
       "serviceable": false,
       "sha512": ""

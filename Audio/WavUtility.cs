@@ -113,4 +113,63 @@ public static class WavUtility
         clip.SetData(samples, 0);
         return clip;
     }
+
+    // ─── G.711 μ-law Network Voice Codec (16 kHz mono, 16 KB/sec) ────────────
+
+    private const int MuLawBias = 0x84;
+    private const int MuLawMax = 0x7FFF - MuLawBias; // 32635
+
+    /// <summary>
+    /// Downsamples arbitrary float PCM audio to 16 kHz mono and encodes it as 8-bit G.711 μ-law.
+    /// </summary>
+    public static byte[] EncodeMuLaw16k(float[] samples, int srcRate, int srcChannels)
+    {
+        float[] mono16k = ResampleTo16kMono(samples, srcRate, srcChannels);
+        byte[] encoded = new byte[mono16k.Length];
+        for (int i = 0; i < mono16k.Length; i++)
+        {
+            float clamped = Mathf.Clamp(mono16k[i], -1f, 1f);
+            int pcm = (int)(clamped * 32767f);
+            encoded[i] = LinearToMuLawSample(pcm);
+        }
+        return encoded;
+    }
+
+    /// <summary>
+    /// Decodes 8-bit G.711 μ-law bytes back into normalized float PCM samples (-1.0f to 1.0f).
+    /// </summary>
+    public static float[] DecodeMuLaw(byte[] encoded)
+    {
+        if (encoded == null || encoded.Length == 0) return Array.Empty<float>();
+        float[] samples = new float[encoded.Length];
+        for (int i = 0; i < encoded.Length; i++)
+        {
+            samples[i] = MuLawToLinearSample(encoded[i]) / 32768f;
+        }
+        return samples;
+    }
+
+    private static byte LinearToMuLawSample(int sample)
+    {
+        int sign = (sample >> 8) & 0x80;
+        if (sign != 0) sample = -sample;
+        if (sample > MuLawMax) sample = MuLawMax;
+        sample += MuLawBias;
+
+        int exponent = 7;
+        for (int expMask = 0x4000; (sample & expMask) == 0 && exponent > 0; exponent--, expMask >>= 1) { }
+        int mantissa = (sample >> (exponent + 3)) & 0x0F;
+        return (byte)~(sign | (exponent << 4) | mantissa);
+    }
+
+    private static short MuLawToLinearSample(byte mulaw)
+    {
+        int val = ~mulaw;
+        int sign = val & 0x80;
+        int exponent = (val >> 4) & 0x07;
+        int mantissa = val & 0x0F;
+        int sample = ((mantissa << 3) + MuLawBias) << exponent;
+        sample -= MuLawBias;
+        return (short)(sign != 0 ? -sample : sample);
+    }
 }

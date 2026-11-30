@@ -21,5 +21,50 @@ public class VoiceChatPatch
         {
             AudioCaptureManager.Instance.BindPlayerVoice(__instance);
         }
+
+        // Hide floating username billboards above players' heads so players cannot meta-check mimics by hovering their crosshair
+        if (PhoneyPlugin.EnableMimicAI.Value && PhoneyPlugin.HidePlayerNameBillboards.Value)
+        {
+            if (__instance.usernameAlpha != null && __instance.usernameAlpha.alpha > 0f)
+            {
+                __instance.usernameAlpha.alpha = 0f;
+            }
+            if (__instance.usernameCanvas != null && __instance.usernameCanvas.gameObject.activeSelf)
+            {
+                __instance.usernameCanvas.gameObject.SetActive(false);
+            }
+            if (__instance.usernameBillboardText != null && __instance.usernameBillboardText.enabled)
+            {
+                __instance.usernameBillboardText.enabled = false;
+            }
+        }
+    }
+
+    [HarmonyPatch("ShowNameBillboard")]
+    [HarmonyPrefix]
+    private static bool ShowNameBillboardPrefix(PlayerControllerB __instance)
+    {
+        if (!PhoneyPlugin.EnableMimicAI.Value || !PhoneyPlugin.HidePlayerNameBillboards.Value)
+        {
+            return true;
+        }
+
+        if (__instance != null)
+        {
+            if (__instance.usernameAlpha != null)
+            {
+                __instance.usernameAlpha.alpha = 0f;
+            }
+            if (__instance.usernameCanvas != null && __instance.usernameCanvas.gameObject.activeSelf)
+            {
+                __instance.usernameCanvas.gameObject.SetActive(false);
+            }
+            if (__instance.usernameBillboardText != null && __instance.usernameBillboardText.enabled)
+            {
+                __instance.usernameBillboardText.enabled = false;
+            }
+        }
+
+        return false;
     }
 }
